@@ -10,7 +10,7 @@ const state = {
   current: null,        // { kind: "normal" | "secret", id: string | null }
   chat: null,           // the open chat as last loaded (messages on the visible path)
   contextInfo: {},      // chatId -> what Gemma could see on the last reply (memory only)
-  replies: new Set(),   // replies being written: { cur, nodes, asking } (see replyIn)
+  replies: new Set(),   // replies being written: { cur, nodes, asking, cancel } (see replyIn)
   pending: [],          // attachments waiting to be sent: { name, mime, data (base64) }
   drafts: new Map(),    // unsent text and files of the other chats: "kind:id" -> { text, pending }
   newWebMode: null,     // web mode and thinking chosen for a chat that is not saved yet
@@ -49,10 +49,10 @@ function noAppToken() {
   document.body.append(p);
 }
 
-async function api(path, { method = "GET", body, raw, secret = false } = {}) {
+async function api(path, { method = "GET", body, raw, secret = false, signal } = {}) {
   const headers = { "Content-Type": raw ? "application/octet-stream" : "application/json", "X-App-Token": APP_TOKEN };
   if (secret) headers["X-Vault-Token"] = state.token || "";
-  const resp = await fetch(path, { method, headers, body: raw || (body && JSON.stringify(body)), cache: "no-store" });
+  const resp = await fetch(path, { method, headers, body: raw || (body && JSON.stringify(body)), cache: "no-store", signal });
   if (resp.status === 401 && resp.headers.get("content-type")?.startsWith("application/json")) {
     const err = await resp.clone().json().catch(() => ({}));
     if (err.error === "app_token") {
@@ -477,7 +477,7 @@ function startReply(cur) {
     showAttachError(`${MAX_REPLIES} chats are waiting for a reply already. Send this when one is finished.`);
     return null;
   }
-  const reply = { cur, nodes: null, asking: new Set() };
+  const reply = { cur, nodes: null, asking: new Set(), cancel: new AbortController() };
   state.replies.add(reply);
   showReplies();
   return reply;
@@ -486,6 +486,16 @@ function startReply(cur) {
 function endReply(reply) {
   state.replies.delete(reply);
   showReplies();
+}
+
+// Closes the connections as well, so the lock request never has to wait for a free one.
+function endSecretReplies() {
+  for (const reply of state.replies) {
+    if (reply.cur.kind !== "secret") continue;
+    reply.cancel.abort();
+    for (const node of reply.nodes || []) node.replaceChildren(), node.remove();
+    endReply(reply);
+  }
 }
 
 // Send or Stop for the open chat, and a mark on every chat with a reply on the way.
@@ -1077,11 +1087,11 @@ async function runTurn(mode, index, newText = "") {
   }
   toBottom();
   try {
-    const resp = await api(`${base(kind)}/${id}/${path}`, { method: "POST", body, secret: kind === "secret" });
+    const resp = await api(`${base(kind)}/${id}/${path}`, { method: "POST", body, secret: kind === "secret", signal: reply.cancel.signal });
     await streamReply(resp, reply);
   } catch (err) {
     endReply(reply);
-    if (err.message !== "locked") {
+    if (err.message !== "locked" && !reply.cancel.signal.aborted) {
       if (sameChat(state.current, cur)) renderChat(state.chat || opened);
       showAttachError(err.message);
     }
@@ -1100,7 +1110,7 @@ async function send(reply, text, uploads, accepted) {
     const title =
       text.replace(/\s+/g, " ").trim().slice(0, 40) || (uploads.length ? `📎 ${uploads[0].name}`.slice(0, 40) : "New chat");
     const body = { title, web_mode: state.newWebMode || defaultWebMode(kind), thinking: state.newThinking };
-    const chat = await (await api(base(kind), { method: "POST", body, secret })).json();
+    const chat = await (await api(base(kind), { method: "POST", body, secret, signal: reply.cancel.signal })).json();
     cur.id = chat.id;
     if (here()) {
       state.chat = { ...chat, messages: [] };
@@ -1111,6 +1121,7 @@ async function send(reply, text, uploads, accepted) {
     method: "POST",
     body: { content: text, attachments: uploads.map(({ size, ...u }) => u) },
     secret,
+    signal: reply.cancel.signal,
   });
   if (resp.ok) {
     accepted();
@@ -1146,12 +1157,7 @@ async function stopReply() {
 function lockUI() {
   if (state.pwMode === "change") closePasswordDialog();
   state.token = null;
-  // The server ends secret replies itself on lock, and denies what they were asking for.
-  for (const reply of state.replies) {
-    if (reply.cur.kind !== "secret") continue;
-    for (const node of reply.nodes || []) node.replaceChildren(), node.remove();
-    state.replies.delete(reply);
-  }
+  endSecretReplies();
   state.contextInfo = {};
   for (const key of state.drafts.keys()) if (key.startsWith("secret:")) state.drafts.delete(key);
   $("search").value = "";
@@ -1168,6 +1174,7 @@ function lockUI() {
 }
 
 async function lockVault() {
+  endSecretReplies();
   await api("/api/vault/lock", { method: "POST" });
   lockUI();
 }
@@ -1416,7 +1423,7 @@ async function onSubmit(e) {
   try {
     await send(reply, text, uploads, () => (accepted = true));
   } catch (err) {
-    if (err.message !== "locked") {
+    if (err.message !== "locked" && !reply.cancel.signal.aborted) {
       if (!accepted) giveBack(cur, text, uploads);
       showAttachError(err.message);
     }

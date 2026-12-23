@@ -245,13 +245,11 @@ def test_secret_lock_during_web_turn(tmp_path):
         h = {"X-Vault-Token": unlocked(c)}
         chat = c.post("/api/secret/chats", json={"title": "s", "web_mode": "ask_once"}, headers=h).json()
         t, out = in_thread(c, f"/api/secret/chats/{chat['id']}/messages", {"content": "x"}, h)
-        aid = wait_pending(c)
+        wait_pending(c)
         c.post("/api/vault/lock")
         t.join(5)
         assert not t.is_alive()
-        ev = events(out["r"])
-        assert ("approval_done", {"id": aid}) in ev
-        assert ev[-1] == ("error", "vault locked")
+        assert events(out["r"])[-1] == ("error", "vault locked")
         assert f.made[0].calls == [] and f.made[0].client.closed
         assert c.app.state.approvals == {}
         h = {"X-Vault-Token": c.post("/api/vault/unlock", json={"password": PW}).json()["token"]}

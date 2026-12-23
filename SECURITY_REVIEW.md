@@ -26,7 +26,7 @@ Line numbers refer to this branch after the fixes.
 | L4 | Low | `data/` created world-readable; `chats.db` readable by other local users | **Fixed** |
 | L5 | Low | API has no authentication for normal chats; any local process/user can use it | **Fixed** (follow-up) |
 | L6 | Low | `web-stack/.env` (SearXNG secret) written world-readable | **Fixed** |
-| M4, L7, L8 | Medium / Low | Found in December 2026, see "Follow-up" | **Fixed** |
+| M4, M5, L7, L8 | Medium / Low | Found in December 2026, see "Follow-up" | **Fixed** |
 | I1–I7 | Info | See "Informational" | Not changed |
 
 No Critical or High issues were found. The vault crypto, Tor routing, CSRF/DNS-rebinding
@@ -302,6 +302,16 @@ Found while testing the page in a real browser; the November review had read the
 - **Fix:** secret answers are dropped once the vault token is gone, only the newest list refresh draws, and a
   reply is drawn only in its own chat.
 - **Test:** `tests/test_browser_ui.py::test_a_secret_reply_never_shows_in_another_chat`.
+
+### M5. A queued secret message reached the model after a lock (Medium) — Fixed
+
+- **Where:** `privatechat/app.py` (`in_turn`, `end_session`), for a short time on `main` after replies began to queue.
+- **Issue:** a secret reply waiting for its turn, or for the model's next word, noticed a lock only afterwards.
+  Its messages were still sent to the local model, and its connection stayed open.
+- **Fix:** a lock cancels every secret reply, the vault is checked again when a reply gets its turn, and the
+  page closes the connections of secret replies before it sends the lock.
+- **Tests:** `tests/test_replies.py::test_locking_ends_secret_replies_at_once`,
+  `tests/test_browser_ui.py::test_locking_closes_the_connections_of_secret_replies`.
 
 ### Accepted risk: no idle auto-lock
 

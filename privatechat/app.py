@@ -255,19 +255,29 @@ def create_app(
     approvals: dict[str, tuple[asyncio.Future, str, bool]] = {}  # id -> (future, chat_id, secret)
     model_turn = asyncio.Lock()  # llama-server has one slot; a request queued there would hit the read timeout
 
-    async def in_turn(messages: list[dict], **options):
-        async with model_turn, contextlib.aclosing(llm(messages, **options)) as events:
+    @contextlib.asynccontextmanager
+    async def model_slot(secret: bool):
+        async with model_turn:
+            if secret and not vault.is_unlocked:
+                raise VaultLocked()  # locked while waiting: the model must not see it any more
+            yield
+
+    async def in_turn(secret: bool, messages: list[dict], **options):
+        async with model_slot(secret), contextlib.aclosing(llm(messages, **options)) as events:
             async for ev in events:
                 yield ev
 
-    async def summarize(*args, **options) -> str:
-        async with model_turn:
+    async def summarize(secret: bool, *args, **options) -> str:
+        async with model_slot(secret):
             return await summarizer(*args, **options)
 
     running: dict[tuple[bool, str], set[asyncio.Task]] = {}  # (secret, chat_id) -> replies being written
 
-    def deny_secret_approvals() -> None:
-        """Lock: pending secret-chat approvals resolve as Deny (thread-safe)."""
+    def end_secret_replies() -> None:
+        """Lock: stop every secret reply, also one that waits for the model or for an approval (thread-safe)."""
+        for (secret, _), tasks in list(running.items()):
+            for task in list(tasks) if secret else ():
+                task.get_loop().call_soon_threadsafe(task.cancel)
         for aid, (fut, _, secret) in list(approvals.items()):
             if secret:
                 approvals.pop(aid, None)
@@ -277,7 +287,7 @@ def create_app(
     def end_session() -> None:
         vault.lock()
         session["token"] = None
-        deny_secret_approvals()
+        end_secret_replies()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -454,7 +464,7 @@ def create_app(
             if secret and not vault.is_unlocked:
                 raise VaultLocked()
             yield _sse("status", f"Reading part {k} of {len(parts)}…")
-            notes.append(await summarize(files.notes_prompt(part, k, len(parts), names), max_tokens=files.NOTE_TOKENS))
+            notes.append(await summarize(secret, files.notes_prompt(part, k, len(parts), names), max_tokens=files.NOTE_TOKENS))
         if secret and not vault.is_unlocked:
             raise VaultLocked()
         await asyncio.to_thread(st.save_notes, chat_id, user["id"], notes)
@@ -487,7 +497,7 @@ def create_app(
     ) -> StreamingResponse:
         # what this reply has produced so far; a reply that is cut off is saved from here
         trace: dict = {"text": [], "steps": [], "sources": [], "session": None, "saved": False}
-        model = in_turn if thinking else functools.partial(in_turn, thinking=False)
+        model = functools.partial(in_turn, secret, **({} if thinking else {"thinking": False}))
 
         def finish(text: str, extra: dict | None = None) -> None:
             meta = dict(extra or {})
@@ -538,7 +548,7 @@ def create_app(
                 yield _sse("status", "Summarizing earlier messages…")
                 prev, rest = plan.needs_summary
                 try:
-                    text = await summarize(context.summary_prompt(prev, rest), max_tokens=SUMMARY_MAX_TOKENS)
+                    text = await summarize(secret, context.summary_prompt(prev, rest), max_tokens=SUMMARY_MAX_TOKENS)
                 except LLMError:
                     log.warning("could not summarize older messages; sending recent ones only")
                     text = ""
@@ -613,6 +623,8 @@ def create_app(
                     if kind == "sse":
                         yield val
                         continue
+                    if kind == "stopped" and secret and not vault.is_unlocked:
+                        kind, val = "error", VaultLocked()  # ended by the lock, not by the Stop button
                     if kind == "error":
                         keep_partial("error")
                         if isinstance(val, LLMError):
@@ -709,7 +721,7 @@ def create_app(
                 await asyncio.to_thread(vault.restore, password, blob)
             except WrongPassword:
                 return JSONResponse({"error": "wrong_password"}, status_code=401)
-            deny_secret_approvals()
+            end_secret_replies()
             throttle.success()
             return open_session()
 
