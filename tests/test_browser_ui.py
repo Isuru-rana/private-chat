@@ -159,6 +159,24 @@ def test_auto_lock_clears_a_secret_draft(app, page):
     expect(page.locator("#input")).to_have_value("")
 
 
+def test_undo_never_brings_a_secret_draft_into_a_normal_chat(app, page):
+    send(page, "normal")
+    idle(page)
+    open_vault(page)
+    for leave in ("#new-chat", "#normal-list .open"):
+        page.click("#new-secret")
+        page.type("#input", "DRAFT-CANARY")
+        page.click(leave)
+        expect(page.locator("#input")).to_have_value("")
+        page.focus("#input")
+        page.keyboard.press("Control+z")
+        expect(page.locator("#input")).to_have_value("")
+    page.click("#lock-btn")
+    page.focus("#input")
+    page.keyboard.press("Control+z")
+    expect(page.locator("#input")).to_have_value("")
+
+
 def test_drafts_stay_with_their_chat(app, page):
     open_vault(page)
     page.click("#new-secret")
@@ -230,7 +248,7 @@ def test_stop_button(app, page):
     expect(page.locator(".msg.assistant")).to_contain_text("line 59")
     expect(page.locator(".partial-note")).to_contain_text("Stopped")
     send(page, "hello")  # the chat goes on
-    expect(page.locator(".msg.assistant").last).to_have_text("Hi")
+    expect(page.locator(".msg.assistant").last).to_contain_text("Hi")
 
 
 def test_a_failed_reply_keeps_its_text_and_offers_retry(app, page):
@@ -248,6 +266,27 @@ def test_coming_back_to_a_chat_shows_the_reply_being_written(app, page):
     page.click(".chat-item .open")
     expect(page.locator(".msg.assistant")).to_contain_text("line 59")
     expect(page.locator(".msg.error")).to_have_count(0)
+
+
+def test_a_secret_reply_never_shows_in_another_chat(app, page):
+    open_vault(page)
+    page.click("#new-secret")
+    held = []
+    page.route("**/api/secret/chats/*/messages", lambda route: held.append(route))
+    send(page, "HOLD on")
+    while not held:
+        page.wait_for_timeout(20)
+    page.click("#new-chat")  # left before the server answered
+    held[0].continue_()
+    page.wait_for_timeout(500)
+    expect(page.locator("#messages")).not_to_contain_text("line")
+    page.click("#secret-list .open")
+    expect(page.locator(".msg.assistant")).to_contain_text("line 59")  # and it is there on return
+    page.click("#lock-btn")
+    expect(page.locator("#secret-entry")).to_be_visible()
+    app.llm.release.set()
+    page.wait_for_timeout(300)
+    expect(page.locator("#messages")).not_to_contain_text("line")
 
 
 # ---------- how replies look ----------

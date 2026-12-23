@@ -49,11 +49,20 @@ def test_search_titles_and_text(place):
     b = c.post(base, json={"title": "Work"}, headers=h).json()
     c.post(f"{base}/{b['id']}/messages", json={"content": "Tell me about the ශ්‍රී ලංකා coast"}, headers=h)
     find = lambda q: c.post(f"{base}/search", json={"q": q}, headers=h).json()
-    assert [(x["id"], x["snippet"]) for x in find("hOLIday")] == [(a["id"], "")]  # the title shows the match
+    assert [x["id"] for x in find("hOLIday")] == [a["id"]]
     hit = find("zebra")
     assert [x["id"] for x in hit] == [b["id"]] and "Zebra" in hit[0]["snippet"]
     assert [x["id"] for x in find("ලංකා")] == [b["id"]]
     assert find("nothing like this") == [] and find("   ") == []
+
+
+def test_search_shows_no_snippet_when_the_title_matches(place):
+    c, base, h, _ = place
+    a = c.post(base, json={"title": "Holiday plans"}, headers=h).json()
+    c.post(f"{base}/{a['id']}/messages", json={"content": "Holiday plans for April"}, headers=h)
+    find = lambda q: c.post(f"{base}/search", json={"q": q}, headers=h).json()
+    assert [x["snippet"] for x in find("holiday")] == [""]
+    assert [x["snippet"] for x in find("april")] == ["Holiday plans for April"]
 
 
 def test_search_only_the_version_on_screen(place):
