@@ -1,6 +1,7 @@
 """Normal (unencrypted, by design) chat storage in SQLite."""
 
 import json
+import os
 import secrets
 import sqlite3
 import time
@@ -8,6 +9,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+from .find import match
 from .tree import annotate_path, latest_leaf, path_to
 
 _SCHEMA = """
@@ -24,16 +26,34 @@ create table if not exists notes(
     chat_id text not null references chats(id) on delete cascade,
     msg_id text not null, notes text not null,
     primary key(chat_id, msg_id));
+create table if not exists settings(key text primary key, value text not null);
 """
 
 HEAD = object()  # append after the chat's current head
 WEB_MODES = ("off", "ask_each", "ask_once", "auto")
+MAX_TITLE = 200
+MAX_INSTRUCTIONS = 2000
+ERASED = 1  # pragma user_version once leftovers of chats deleted by older versions are erased
 
 
 def check_web_mode(mode: str) -> str:
     if mode not in WEB_MODES:
         raise ValueError(f"web_mode must be one of {WEB_MODES}")
     return mode
+
+
+def clean_title(title: str) -> str:
+    title = " ".join(title.split())[:MAX_TITLE]
+    if not title:
+        raise ValueError("a chat needs a name")
+    return title
+
+
+def clean_instructions(text: str) -> str:
+    text = text.strip()
+    if len(text) > MAX_INSTRUCTIONS:
+        raise ValueError(f"instructions can be at most {MAX_INSTRUCTIONS} characters")
+    return text
 
 
 def _row_to_message(
@@ -54,6 +74,17 @@ class NormalStore:
         with self._db() as db:
             db.executescript(_SCHEMA)
             self._migrate(db)
+        os.chmod(self.db_path, 0o600)
+        self._erase_leftovers()
+
+    def _erase_leftovers(self) -> None:
+        """Once per file: older versions left the text of deleted chats readable in unused pages."""
+        with self._db() as db:
+            if db.execute("pragma user_version").fetchone()[0] >= ERASED:
+                return
+            db.execute("pragma temp_store = memory")  # vacuum's working copy never touches the disk
+            db.execute("vacuum")
+            db.execute(f"pragma user_version = {ERASED}")
 
     @staticmethod
     def _migrate(db: sqlite3.Connection) -> None:
@@ -81,12 +112,15 @@ class NormalStore:
                 db.execute("update chats set head = ? where id = ?", (prev, chat_id))
         if "web_mode" not in {row[1] for row in db.execute("pragma table_info(chats)")}:
             db.execute("alter table chats add column web_mode text not null default 'ask_once'")
+        if "thinking" not in {row[1] for row in db.execute("pragma table_info(chats)")}:
+            db.execute("alter table chats add column thinking integer not null default 1")
 
     @contextmanager
     def _db(self) -> Iterator[sqlite3.Connection]:
         db = sqlite3.connect(self.db_path)
         try:
             db.execute("pragma foreign_keys = on")
+            db.execute("pragma secure_delete = on")  # deleted text is overwritten with zeros
             with db:
                 yield db
         finally:
@@ -112,11 +146,14 @@ class NormalStore:
 
     def get_chat(self, chat_id: str) -> dict | None:
         with self._db() as db:
-            row = db.execute("select id, title, updated, head, web_mode from chats where id = ?", (chat_id,)).fetchone()
+            row = db.execute(
+                "select id, title, updated, head, web_mode, thinking from chats where id = ?", (chat_id,)
+            ).fetchone()
             if row is None:
                 return None
             msgs = self._messages(db, chat_id)
-        return {"id": row[0], "title": row[1], "updated": row[2], "head": row[3], "web_mode": row[4], "messages": annotate_path(msgs, row[3])}
+        return {"id": row[0], "title": row[1], "updated": row[2], "head": row[3], "web_mode": row[4],
+                "thinking": bool(row[5]), "messages": annotate_path(msgs, row[3])}
 
     def get_message(self, chat_id: str, msg_id: str) -> dict | None:
         with self._db() as db:
@@ -126,21 +163,54 @@ class NormalStore:
         with self._db() as db:
             return path_to(self._messages(db, chat_id), msg_id)
 
-    def create_chat(self, title: str, web_mode: str | None = None) -> dict:
+    def search(self, query: str) -> list[dict]:
+        with self._db() as db:
+            rows = db.execute("select id, title, updated, head from chats order by updated desc").fetchall()
+            found = []
+            for cid, title, updated, head in rows:
+                msgs = db.execute("select id, parent, content from messages where chat_id = ? order by idx", (cid,))
+                found.append(match({"id": cid, "title": title, "updated": updated, "head": head, "messages": [
+                    {"id": i, "parent": p, "content": c} for i, p, c in msgs]}, query))
+        return [f for f in found if f]
+
+    def create_chat(self, title: str, web_mode: str | None = None, thinking: bool = True) -> dict:
         mode = check_web_mode(web_mode or "ask_once")
-        chat = {"id": secrets.token_hex(8), "title": title, "updated": time.time(), "web_mode": mode}
+        chat = {"id": secrets.token_hex(8), "title": title, "updated": time.time(), "web_mode": mode,
+                "thinking": thinking}
         with self._db() as db:
             db.execute(
-                "insert into chats (id, title, updated, web_mode) values (?, ?, ?, ?)",
-                (chat["id"], title, chat["updated"], mode),
+                "insert into chats (id, title, updated, web_mode, thinking) values (?, ?, ?, ?, ?)",
+                (chat["id"], title, chat["updated"], mode, thinking),
             )
         return chat
 
-    def set_web_mode(self, chat_id: str, mode: str) -> None:
-        check_web_mode(mode)
+    def _set(self, chat_id: str, column: str, value) -> None:
         with self._db() as db:
-            if db.execute("update chats set web_mode = ? where id = ?", (mode, chat_id)).rowcount == 0:
+            if db.execute(f"update chats set {column} = ? where id = ?", (value, chat_id)).rowcount == 0:
                 raise KeyError(chat_id)
+
+    def rename(self, chat_id: str, title: str) -> str:
+        title = clean_title(title)
+        self._set(chat_id, "title", title)
+        return title
+
+    def set_thinking(self, chat_id: str, on: bool) -> None:
+        self._set(chat_id, "thinking", on)
+
+    def instructions(self) -> str:
+        """The user's standing instructions, given to the model in every chat."""
+        with self._db() as db:
+            row = db.execute("select value from settings where key = 'instructions'").fetchone()
+        return row[0] if row else ""
+
+    def set_instructions(self, text: str) -> str:
+        text = clean_instructions(text)
+        with self._db() as db:
+            db.execute("insert or replace into settings values ('instructions', ?)", (text,))
+        return text
+
+    def set_web_mode(self, chat_id: str, mode: str) -> None:
+        self._set(chat_id, "web_mode", check_web_mode(mode))
 
     def append_message(
         self, chat_id: str, role: str, content: str, attachments: list | None = None, parent=HEAD,

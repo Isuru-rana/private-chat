@@ -186,3 +186,21 @@ def test_tools_sent_only_when_given():
 
     asyncio.run(go())
     assert h.body["tools"] == [{"type": "function", "function": {"name": "t"}}]
+
+
+def test_thinking_off_is_sent_to_the_model():
+    bodies = []
+
+    def handler(req):
+        bodies.append(json.loads(req.content))
+        return httpx.Response(200, content=sse({"content": "x"}))
+
+    async def go():
+        for thinking in (True, False):
+            async for _ in stream_chat([{"role": "user", "content": "hi"}], base_url=BASE,
+                                       client=client_for(handler), thinking=thinking):
+                pass
+
+    asyncio.run(go())
+    assert "chat_template_kwargs" not in bodies[0]
+    assert bodies[1]["chat_template_kwargs"] == {"enable_thinking": False}

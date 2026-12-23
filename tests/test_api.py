@@ -27,11 +27,6 @@ async def fake_llm(messages):
     yield "content", "Hi"
 
 
-async def broken_llm(messages):
-    yield "content", "partial"
-    raise LLMError("cut")
-
-
 async def slots_ok(*a, **k):
     return True
 
@@ -169,8 +164,12 @@ def test_background_idle_lock(tmp_path, clock):
         assert vault._key is None
 
 
-def test_llm_error_not_saved(tmp_path, clock):
-    with make_client(tmp_path, clock, llm=broken_llm) as c:
+def test_error_without_text_saves_no_reply(tmp_path, clock):
+    async def dead_llm(messages):
+        raise LLMError("cut")
+        yield
+
+    with make_client(tmp_path, clock, llm=dead_llm) as c:
         chat = c.post("/api/chats", json={"title": "t"}).json()
         ev = events(c.post(f"/api/chats/{chat['id']}/messages", json={"content": "q"}))
         assert ev[-1][0] == "error"

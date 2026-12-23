@@ -84,8 +84,12 @@ def seal(
     return seal_with_key(key, salt, kdf, plaintext), key
 
 
+def looks_like_vault(blob: bytes) -> bool:
+    return len(blob) >= _HEADER_LEN + NONCE_LEN and blob[:4] == MAGIC
+
+
 def open_blob(password: str, blob: bytes) -> tuple[bytes, bytearray, bytes, KdfParams]:
-    if len(blob) < _HEADER_LEN + NONCE_LEN or blob[:4] != MAGIC:
+    if not looks_like_vault(blob):
         raise WrongPassword()
     kdf = KdfParams(*_PARAMS.unpack(blob[4 : 4 + _PARAMS.size]))
     if not _sane(kdf):

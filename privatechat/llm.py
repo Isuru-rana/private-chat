@@ -21,10 +21,13 @@ async def stream_chat(
     base_url: str = LLAMA_URL,
     client: httpx.AsyncClient | None = None,
     tools: list[dict] | None = None,
+    thinking: bool = True,
 ) -> AsyncIterator[tuple[str, object]]:
     body = {"model": MODEL, "messages": messages, "stream": True, "max_tokens": MAX_TOKENS}
     if tools:
         body["tools"] = tools
+    if not thinking:
+        body["chat_template_kwargs"] = {"enable_thinking": False}
     calls: dict[int, dict] = {}
     own = client is None
     client = client or httpx.AsyncClient(timeout=httpx.Timeout(10.0, read=300.0))
