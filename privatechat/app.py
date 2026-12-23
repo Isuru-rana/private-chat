@@ -1,5 +1,6 @@
 """HTTP API: normal chats (SQLite) + secret chats (encrypted vault), streamed replies."""
 
+from datetime import datetime
 import asyncio
 import contextlib
 import hashlib
@@ -154,6 +155,26 @@ def outside_text(history: list[dict]) -> str | None:
     return None
 
 
+def now_note() -> str:
+    """This machine's local date and time, so the model doesn't guess or print a placeholder."""
+    now = datetime.now().astimezone()
+    return f"Current local date and time: {now:%A} {now.day} {now:%B %Y, %H:%M} (UTC{now:%:z})."
+
+
+def with_now(msgs: list[dict], note: str) -> list[dict]:
+    """Put the time note on the newest user message only. It changes every minute, so at the start
+    of the prompt it would stop llama-server reusing its cache of the unchanged earlier turns."""
+    if not msgs or msgs[-1].get("role") != "user":
+        return files.with_system(msgs, note)
+    last = msgs[-1]
+    c = last.get("content")
+    if isinstance(c, list):
+        content = [{"type": "text", "text": f"({note})"}, *c]
+    else:
+        content = f"({note})\n\n{c or ''}"
+    return [*msgs[:-1], {**last, "content": content}]
+
+
 def _default_web_session(chat_id: str, allowed: set[str]) -> WebSession:
     return WebSession(allowed, client=tor_client(isolation_for_chat(chat_id)))
 
@@ -192,6 +213,7 @@ def create_app(
     web_session_factory: Callable[[str, set[str]], WebSession] | None = None,
     tor_check: Callable[[], Awaitable[bool]] = tor_reachable,
     app_token: str | None = None,
+    now_text: Callable[[], str | None] = now_note,
 ) -> FastAPI:
     """app_token: per-launch secret every /api request must carry in X-App-Token (random if not given)."""
     app_token = app_token or secrets.token_urlsafe(32)
@@ -470,6 +492,9 @@ def create_app(
                 msgs = plan.final_messages()
                 if pin:
                     msgs = files.with_system(msgs, pin)
+                note = now_text()
+                if note:
+                    msgs = with_now(msgs, note)
                 turn_mode, meta = mode, None
                 if turn_mode != "off" and not await tor_check():  # never fall back to a direct fetch
                     yield _sse("web", TOR_DOWN)

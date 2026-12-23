@@ -1,4 +1,5 @@
 from conftest import plain
+import re
 import json
 import logging
 import os
@@ -50,6 +51,7 @@ APP_TOKEN = "test-app-token"
 def make_client(tmp_path, clock, llm=fake_llm, **kw):
     kw.setdefault("allowed_hosts", ["testserver"])
     kw.setdefault("app_token", APP_TOKEN)
+    kw.setdefault("now_text", lambda: None)  # tests compare exact message lists; test_now_note covers it
     async def _no_tor():
         return False
 
@@ -530,3 +532,36 @@ def test_wipe_resets_throttle(client):
     client.post("/api/vault/create", json={"password": NEW_PW})
     client.post("/api/vault/lock")
     assert client.post("/api/vault/unlock", json={"password": NEW_PW}).status_code == 200
+
+
+def test_now_note_reaches_the_model(tmp_path, clock):
+    seen = []
+
+    async def llm(msgs, **_):
+        seen.append(msgs)
+        yield "content", "ok"
+
+    c = make_client(tmp_path, clock, llm=llm, now_text=lambda: "NOW-CANARY")
+    chat = c.post("/api/chats", json={"title": "t"}).json()
+    c.post(f"/api/chats/{chat['id']}/messages", json={"content": "what time is it?"})
+    assert seen[-1][-1] == {"role": "user", "content": "(NOW-CANARY)\n\nwhat time is it?"}
+    c.post(f"/api/chats/{chat['id']}/messages", json={"content": "and now?"})
+    assert seen[-1][0] == {"role": "user", "content": "what time is it?"}  # earlier turns stay unchanged
+    assert seen[-1][-1]["content"].startswith("(NOW-CANARY)")
+    stored = c.get(f"/api/chats/{chat['id']}").json()["messages"]
+    assert all("NOW-CANARY" not in m["content"] for m in stored)  # never saved
+
+
+def test_with_now_on_image_message():
+    from privatechat.app import with_now
+
+    img = {"type": "image_url", "image_url": {"url": "data:x"}}
+    out = with_now([{"role": "user", "content": [img]}], "T")
+    assert out[-1]["content"] == [{"type": "text", "text": "(T)"}, img]
+    assert with_now([{"role": "assistant", "content": "a"}], "T")[0] == {"role": "system", "content": "T"}
+
+
+def test_now_note_format():
+    from privatechat.app import now_note
+
+    assert re.fullmatch(r"Current local date and time: \w+ \d{1,2} \w+ \d{4}, \d\d:\d\d \(UTC[+-]\d\d:\d\d\)\.", now_note())

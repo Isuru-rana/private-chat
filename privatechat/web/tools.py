@@ -20,7 +20,9 @@ def _spec(name, desc, prop, pdesc):
 
 
 TOOL_SPECS = [
-    _spec("web_search", "Search the web. Cite the pages you use in your answer.", "query", "Search query"),
+    _spec("web_search", "Search the web for anything current or that you are unsure of (news, prices, recent events, "
+          "facts newer than your training). Never answer with a placeholder like [Insert X]; search instead. "
+          "Cite the pages you use in your answer.", "query", "Search query"),
     _spec("read_page", "Read a web page as text. Only URLs from search results, pages already read, "
           "or the user's message can be opened. Cite pages you use.", "url", "Exact URL to open"),
     _spec("view_image", "Look at an image. Only image URLs listed on a page you read or given by the "
