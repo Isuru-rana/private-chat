@@ -215,3 +215,39 @@ def test_replies_take_turns_on_the_model(tmp_path):
         assert most == 1
         assert all(ev[-1] == ("done", True) for ev in both)
         assert all(c.get(f"/api/chats/{i}").json()["messages"][-1]["content"] == "abc" for i in ids)
+
+
+def test_locking_ends_secret_replies_at_once(tmp_path):
+    """Also the ones that wait for their turn: nothing of a locked vault may reach the model any more."""
+    release, seen = threading.Event(), []
+
+    async def llm(messages, tools=None):
+        seen.append(str(messages))
+        yield "content", "working"
+        while not release.is_set():
+            await asyncio.sleep(0.01)
+
+    with make_client(tmp_path, Clock(), llm=llm) as c, ThreadPoolExecutor(3) as pool:
+        h = {"X-Vault-Token": unlocked(c)}
+        normal = c.post("/api/chats", json={"title": "n", "web_mode": "off"}).json()["id"]
+        secret = [c.post("/api/secret/chats", json={"title": t, "web_mode": "off"}, headers=h).json()["id"] for t in "ab"]
+
+        def ask(path, text, headers=None):
+            return pool.submit(lambda: events(c.post(f"{path}/messages", json={"content": text}, headers=headers)))
+
+        try:
+            first = ask(f"/api/secret/chats/{secret[0]}", "RUNNING", h)
+            assert wait_for(lambda: len(seen) == 1)
+            queued = ask(f"/api/secret/chats/{secret[1]}", "QUEUED-CANARY", h)
+            other = ask(f"/api/chats/{normal}", "normal question")
+            assert wait_for(lambda: c.get(f"/api/chats/{normal}").json()["messages"])
+            time.sleep(0.2)
+            c.post("/api/vault/lock")
+            assert first.result(3)[-1] == ("error", "vault locked")  # the model has not said a word since
+            assert queued.result(3)[-1] == ("error", "vault locked")
+            assert wait_for(lambda: len(seen) == 2)  # the normal reply gets its turn
+        finally:
+            release.set()
+        assert other.result(3)[-1] == ("done", True)
+        assert "normal question" in seen[1]
+        assert not any("QUEUED-CANARY" in m for m in seen)

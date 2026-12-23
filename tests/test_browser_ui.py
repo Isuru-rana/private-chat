@@ -390,6 +390,24 @@ def test_only_a_few_chats_can_wait_for_replies(app, page):
     expect(page.locator("#secret-entry")).to_be_visible()
 
 
+def test_locking_closes_the_connections_of_secret_replies(app, page):
+    # even before the server has answered: the lock must never wait behind them
+    ended, held = [], []
+    page.on("requestfailed", lambda r: ended.append(r.url))
+    page.on("requestfinished", lambda r: ended.append(r.url))
+    open_vault(page)
+    page.click("#new-secret")
+    send(page, "HOLD on")
+    expect(page.locator(".msg.assistant")).to_contain_text("line 59")
+    page.route("**/api/vault/lock", lambda route: held.append(route))
+    page.click("#lock-btn")
+    assert wait(lambda: page.wait_for_timeout(20) or (held and any(u.endswith("/messages") for u in ended)))
+    held[0].continue_()
+    expect(page.locator("#secret-entry")).to_be_visible()
+    expect(page.locator("#attach-error")).to_be_empty()
+    expect(page.locator("#input")).to_have_value("")
+
+
 def test_locking_leaves_a_normal_reply_alone(app, page):
     app.tor = True
     send(page, "WEB question")
