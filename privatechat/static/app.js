@@ -415,6 +415,15 @@ function emptyComposer() {
   autosize();
 }
 
+// Every chat starts with a new text box, so Ctrl+Z can't bring back text typed in another chat.
+function freshInput() {
+  const old = $("input");
+  const fresh = old.cloneNode(false);
+  fresh.value = "";
+  old.replaceWith(fresh);
+  wireInput();
+}
+
 function putDraftAway() {
   const cur = state.current;
   if (!cur) return;
@@ -427,6 +436,7 @@ function takeDraftOut() {
   const key = draftKey(state.current);
   const draft = state.drafts.get(key);
   state.drafts.delete(key);
+  freshInput();
   $("input").value = draft?.text || "";
   state.pending = draft?.pending || [];
   showAttachError("");
@@ -877,14 +887,20 @@ async function streamReply(resp, chatId, kind) {
     const detail = (await resp.json().catch(() => ({}))).detail;
     throw new Error(typeof detail === "string" ? detail : `request failed (${resp.status})`);
   }
-  let follow = atBottom();
-  const holder = addMessage("assistant", "");
+  const holder = document.createElement("div");
+  holder.className = "msg assistant";
   const live = document.createElement("div");
   live.className = "web-live";
   live.hidden = true;
-  holder.after(live);
-  if (follow) toBottom();
   const streaming = (state.streaming = { kind, id: chatId, nodes: [holder, live] });
+  // Another chat may have been opened, or the vault locked, while the message was on its way:
+  // the reply is drawn only in its own chat. renderChat puts it there when that chat is opened again.
+  if (state.current.kind === kind && state.current.id === chatId && stillOpen(kind)) {
+    const follow = atBottom();
+    $("empty").hidden = true;
+    $("messages").append(holder, live);
+    if (follow) toBottom();
+  }
   const cards = new Map();
   const steps = [];
   let reasoning = "";
@@ -896,7 +912,8 @@ async function streamReply(resp, chatId, kind) {
   let buf = "";
   // Follow the text only while the reader is at the bottom: scrolling up to read must not be undone.
   const keepPlace = (change) => {
-    follow = atBottom();
+    if (!stillOpen(kind)) return;
+    const follow = holder.isConnected && atBottom();
     change();
     if (follow) toBottom();
   };
@@ -1018,7 +1035,7 @@ async function runTurn(mode, index, newText = "") {
     await streamReply(resp, id, kind);
   } catch (err) {
     if (err.message !== "locked") {
-      renderChat(state.chat);
+      if (state.current.id === id) renderChat(state.chat);
       showAttachError(err.message);
     }
   } finally {
@@ -1087,6 +1104,10 @@ function lockUI() {
   if (state.pwMode === "change") closePasswordDialog();
   pendingApprovals.clear(); // the server denies secret approvals itself on lock
   state.token = null;
+  if (state.streaming?.kind === "secret") {
+    for (const node of state.streaming.nodes) node.replaceChildren(), node.remove();
+    state.streaming = null;
+  }
   state.contextInfo = {};
   for (const key of state.drafts.keys()) if (key.startsWith("secret:")) state.drafts.delete(key);
   $("search").value = "";
@@ -1097,19 +1118,9 @@ function lockUI() {
   setUnlockedUI(false);
   $("secret-list").replaceChildren();
   if (state.current && state.current.kind === "secret") {
-    freshInput(); // before newChat, which would keep the text as a draft
-    state.pending = [];
+    emptyComposer(); // before newChat, which would keep the text as a draft
     newChat("normal");
   } else refreshLists();
-}
-
-// A new text box in place of the old one, so Ctrl+Z can't bring secret text back either.
-function freshInput() {
-  const old = $("input");
-  const fresh = old.cloneNode(false);
-  fresh.value = "";
-  old.replaceWith(fresh);
-  wireInput();
 }
 
 async function lockVault() {
@@ -1283,9 +1294,9 @@ async function saveBackup() {
 
 async function openRestore() {
   closePasswordDialog();
-  const { exists } = await (await api("/api/vault")).json();
   $("restore-form").reset();
   $("restore-error").textContent = "";
+  const { exists } = await (await api("/api/vault")).json();
   $("restore-replace").hidden = !exists;
   syncRestore();
   $("restore-dialog").showModal();

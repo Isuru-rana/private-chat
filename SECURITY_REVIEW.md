@@ -26,6 +26,7 @@ Line numbers refer to this branch after the fixes.
 | L4 | Low | `data/` created world-readable; `chats.db` readable by other local users | **Fixed** |
 | L5 | Low | API has no authentication for normal chats; any local process/user can use it | **Fixed** (follow-up) |
 | L6 | Low | `web-stack/.env` (SearXNG secret) written world-readable | **Fixed** |
+| M4, L7, L8 | Medium / Low | Found in December 2026, see "Follow-up" | **Fixed** |
 | I1–I7 | Info | See "Informational" | Not changed |
 
 No Critical or High issues were found. The vault crypto, Tor routing, CSRF/DNS-rebinding
@@ -264,8 +265,54 @@ defences and output escaping are sound (details under "Checked and found sound")
   cryptography 50.0.2, argon2-cffi 25.1.0, pydantic 2.14.1, pypdf 6.21.4). Container images are
   pinned (`alpine:3.24.1`, `searxng/searxng:2026.10.25-54ca1d9cf`).
 
+---
+
+## Follow-up, December 2026
+
+Found while testing the page in a real browser; the November review had read the code but not driven the UI.
+
+### M4. Unsent secret text moved into a normal chat on lock (Medium) — Fixed
+
+- **Where:** `privatechat/static/app.js` (`lockUI`, `newChat`, `openChat`).
+- **Issue:** the message box and picked files were shared by all chats. Locking the vault (button or
+  auto-lock) or opening another chat left a secret draft in the box of a normal chat. Pressing Enter saved
+  it unencrypted in `chats.db`.
+- **Fix:** every chat has its own draft, in the page's memory only. A lock drops secret drafts and replaces
+  the text box, so Ctrl+Z can't bring the text back. Files still being read go to the chat they were picked
+  for. Typing in a secret chat counts as use, so the auto-lock doesn't fire mid-sentence.
+- **Tests:** `tests/test_browser_ui.py` (`test_locking_clears_a_secret_draft`,
+  `test_auto_lock_clears_a_secret_draft`, `test_drafts_stay_with_their_chat`).
+
+### L7. Deleted normal chats stayed readable in `chats.db` (Low) — Fixed
+
+- **Where:** `privatechat/store.py`.
+- **Issue:** SQLite only marks deleted rows as free. The text of deleted chats stayed in the file.
+- **Fix:** `secure_delete` on every connection, one `VACUUM` for files written by older versions, and the
+  file is now 0600. Freed disk blocks and backups are outside the app's reach.
+- **Tests:** `tests/test_store.py`.
+
+### L8. Secret answers could be drawn after a lock or in another chat (Low) — Fixed
+
+- **Where:** `privatechat/static/app.js` (`refreshLists`, `openChat`, `renderChat`, `streamReply`).
+- **Issue:** a chat or chat list requested just before a lock could be shown just after it.
+  A reply was drawn in whichever chat was open when the server answered, so opening a normal chat right after
+  sending a secret message showed the secret reply there (on screen only, never saved there).
+- **Fix:** secret answers are dropped once the vault token is gone, only the newest list refresh draws, and a
+  reply is drawn only in its own chat.
+- **Test:** `tests/test_browser_ui.py::test_a_secret_reply_never_shows_in_another_chat`.
+
+### New surface
+
+- **Backup / restore:** the backup is the encrypted file itself and needs the vault token. Restore needs the
+  app key, opens the file with its password before touching anything, and refuses to replace a vault without
+  an explicit flag. It reveals nothing, so it needs no vault password (same reasoning as wipe). Only this
+  route accepts bodies up to 512 MB.
+- **Markdown:** replies now render lists, tables and links (`privatechat/static/markdown.js`). All text is
+  escaped, links are buttons that copy the address, and pictures are never loaded.
+- **Stopped replies** keep their web steps, so an answer written after reading the web still makes the next
+  turn ask first (M3).
+
 ## Test note
 
-`tests/test_web_pages.py::test_parser_fast_with_many_tags` (asserts parsing 1 s) fails in the
-review environment both before and after these changes (~1.5 s on a slow shared CPU). It is a
-performance check unrelated to these fixes; everything else passes.
+The parser speed test failed on slow machines because it compared against a fixed 1 s. Since December 2026 it
+compares the parser with itself (`test_parser_time_grows_in_step_with_the_page`).
