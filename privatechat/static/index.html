@@ -10,17 +10,20 @@
 <body>
   <aside id="sidebar">
     <button id="new-chat" class="side-btn">＋ New chat</button>
+    <input id="search" type="search" placeholder="Search chats" aria-label="Search chats" autocomplete="off" spellcheck="false">
     <button id="secret-entry" class="side-btn secret-entry">🔒 Secret chats</button>
     <section id="secret-section" hidden>
       <div class="group-label">Secret</div>
       <button id="new-secret" class="side-btn subtle">＋ New secret chat</button>
       <ul id="secret-list" class="chat-list"></ul>
     </section>
-    <nav id="normal-list"></nav>
+    <nav id="normal-list" aria-label="Chats"></nav>
+    <button id="settings-btn" class="side-btn subtle">⚙ Settings</button>
   </aside>
 
   <main>
     <header id="topbar">
+      <button id="side-toggle" type="button" aria-label="Chat list" aria-controls="sidebar" aria-expanded="true" title="Show or hide the chat list">☰</button>
       <span class="model">gemma4-26b</span>
       <span id="mode-label"></span>
       <button id="lock-btn" class="lock-btn" hidden>🔒 Lock</button>
@@ -39,8 +42,10 @@
           <button id="web-btn" type="button" aria-label="Web access: Ask once per answer" aria-haspopup="menu" aria-expanded="false" title="Web access">🌐</button>
           <div id="web-menu" role="menu" aria-label="Web access" hidden></div>
         </div>
+        <button id="think-btn" type="button" aria-label="Thinking" aria-pressed="true">🧠</button>
         <textarea id="input" rows="1" placeholder="Message…" autocomplete="off" spellcheck="false"></textarea>
         <button id="send" type="submit" aria-label="Send">↑</button>
+        <button id="stop" type="button" aria-label="Stop" title="Stop this reply" hidden>■</button>
       </div>
       <p id="attach-error" class="attach-error" role="alert"></p>
     </form>
@@ -57,9 +62,12 @@
       <input id="pw2" type="password" autocomplete="off" spellcheck="false" placeholder="Repeat password" hidden>
       <p id="pw-error" class="error" role="alert"></p>
       <div class="row">
-        <button type="button" id="pw-forgot" class="link">Forgot password?</button>
         <button type="button" id="pw-cancel" class="ghost">Cancel</button>
         <button type="submit" id="pw-ok">Unlock</button>
+      </div>
+      <div class="links">
+        <button type="button" id="pw-forgot">Forgot password?</button>
+        <button type="button" id="pw-restore">Restore backup</button>
       </div>
     </form>
   </dialog>
@@ -78,6 +86,55 @@
     </form>
   </dialog>
 
+  <dialog id="settings-dialog" aria-labelledby="set-title">
+    <form id="settings-form" method="dialog">
+      <h2 id="set-title">Settings</h2>
+      <label for="set-instructions">Instructions for every chat</label>
+      <textarea id="set-instructions" rows="4" maxlength="2000" autocomplete="off" spellcheck="false" placeholder="e.g. Keep answers short."></textarea>
+      <section id="set-secret" hidden>
+        <label for="set-secret-instructions">🔒 Only for secret chats</label>
+        <textarea id="set-secret-instructions" rows="3" maxlength="2000" autocomplete="off" spellcheck="false"></textarea>
+        <div class="set-row">
+          <label for="set-idle">🔒 Lock when unused for</label>
+          <select id="set-idle">
+            <option value="1">1 minute</option>
+            <option value="5">5 minutes</option>
+            <option value="10">10 minutes</option>
+            <option value="30">30 minutes</option>
+            <option value="60">1 hour</option>
+          </select>
+        </div>
+        <div class="set-row">
+          <span>🔒 Encrypted copy of your secret chats</span>
+          <button type="button" id="backup-btn" class="ghost">Save backup</button>
+        </div>
+      </section>
+      <p id="set-error" class="error" role="alert"></p>
+      <div class="row">
+        <button type="button" id="set-cancel" class="ghost">Cancel</button>
+        <button type="submit" id="set-ok">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="restore-dialog" aria-labelledby="restore-title">
+    <form id="restore-form" method="dialog">
+      <h2 id="restore-title">Restore a backup</h2>
+      <p class="help">Use the password the backup was saved with.</p>
+      <input id="restore-file" type="file" accept=".bin" aria-label="Backup file">
+      <input id="restore-pw" type="password" autocomplete="off" spellcheck="false" placeholder="Password">
+      <div id="restore-replace" hidden>
+        <p class="help">This replaces the secret chats on this laptop for good.</p>
+        <input id="restore-confirm" type="text" autocomplete="off" spellcheck="false" placeholder="Type REPLACE to confirm">
+      </div>
+      <p id="restore-error" class="error" role="alert"></p>
+      <div class="row">
+        <button type="button" id="restore-cancel" class="ghost">Cancel</button>
+        <button type="submit" id="restore-ok" disabled>Restore</button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog id="reader-dialog" aria-labelledby="reader-title">
     <h2 id="reader-title"></h2>
     <p id="reader-url" class="help"></p>
@@ -88,6 +145,7 @@
     </div>
   </dialog>
 
+  <script src="/static/markdown.js"></script>
   <script src="/static/app.js"></script>
 </body>
 </html>
