@@ -223,7 +223,8 @@ defences and output escaping are sound (details under "Checked and found sound")
   - **Closing the app window still locks:** `run.sh` stops the backend when Brave exits, and the
     key lives only in backend memory.
   - **A reload or a navigation inside the window** may leave the vault unlocked on the backend until
-    the **10-minute idle auto-lock** (suspend time counts). The reloaded page itself starts locked and
+    the next page start or until the app is closed (the idle auto-lock that used to end this was removed in
+    December 2026, see "Follow-up"). The reloaded page itself starts locked and
     holds no vault token, so nothing secret is shown; it locks the backend on start-up too.
   - `tests/test_browser_lock.py::test_closing_the_tab_locks_the_vault` skips when `PC_CHROMIUM`
     points at Brave, with this reason.
@@ -237,7 +238,8 @@ defences and output escaping are sound (details under "Checked and found sound")
   whole header as AAD; no password hash stored; wrong password = tag failure. Key held in a
   `bytearray` only while unlocked and zeroed on lock / password change; `change_password` compares
   derived keys in constant time. Writes go to a `mkstemp` file (0600) → `fsync` → `os.replace`;
-  no plaintext temp files. Idle lock uses `CLOCK_BOOTTIME`, so suspend counts.
+  no plaintext temp files. The idle lock that existed at the time used
+  `CLOCK_BOOTTIME`, so suspend counted.
 - **Leaks:** no access log; `httpx`/`httpcore` loggers raised to WARNING so fetched URLs are not
   logged; streaming errors log only the exception class; core dumps disabled
   (`privatechat/__main__.py`); the frontend uses no `localStorage`/`sessionStorage`/IndexedDB/cookies;
@@ -275,13 +277,13 @@ Found while testing the page in a real browser; the November review had read the
 
 - **Where:** `privatechat/static/app.js` (`lockUI`, `newChat`, `openChat`).
 - **Issue:** the message box and picked files were shared by all chats. Locking the vault (button or
-  auto-lock) or opening another chat left a secret draft in the box of a normal chat. Pressing Enter saved
+  the auto-lock of that time) or opening another chat left a secret draft in the box of a normal chat. Pressing Enter saved
   it unencrypted in `chats.db`.
 - **Fix:** every chat has its own draft, in the page's memory only. A lock drops secret drafts and replaces
   the text box, so Ctrl+Z can't bring the text back. Files still being read go to the chat they were picked
-  for. Typing in a secret chat counts as use, so the auto-lock doesn't fire mid-sentence.
+  for.
 - **Tests:** `tests/test_browser_ui.py` (`test_locking_clears_a_secret_draft`,
-  `test_auto_lock_clears_a_secret_draft`, `test_drafts_stay_with_their_chat`).
+  `test_a_lock_from_elsewhere_clears_a_secret_draft`, `test_drafts_stay_with_their_chat`).
 
 ### L7. Deleted normal chats stayed readable in `chats.db` (Low) — Fixed
 
@@ -301,6 +303,13 @@ Found while testing the page in a real browser; the November review had read the
   reply is drawn only in its own chat.
 - **Test:** `tests/test_browser_ui.py::test_a_secret_reply_never_shows_in_another_chat`.
 
+### Accepted risk: no idle auto-lock
+
+Removed at the owner's request. An unlocked vault now stays open, also while the laptop sleeps, until the Lock
+button, a reload, a second tab or closing the app. Anyone who reaches an unattended, unlocked laptop with the
+vault open can read the secret chats, and the key stays in memory for longer. The screen lock is the
+protection for that case.
+
 ### New surface
 
 - **Backup / restore:** the backup is the encrypted file itself and needs the vault token. Restore needs the
@@ -309,6 +318,9 @@ Found while testing the page in a real browser; the November review had read the
   route accepts bodies up to 512 MB.
 - **Markdown:** replies now render lists, tables and links (`privatechat/static/markdown.js`). All text is
   escaped, links are buttons that copy the address, and pictures are never loaded.
+- **Several replies at once:** leaving a chat no longer denies its web requests. They stay unanswered (and are
+  denied after 5 minutes) until the user opens that chat and sees the card, so nothing is approved unseen.
+  At most 4 replies are open at a time, so the Lock button always gets a connection.
 - **Stopped replies** keep their web steps, so an answer written after reading the web still makes the next
   turn ask first (M3).
 

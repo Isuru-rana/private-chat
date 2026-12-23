@@ -317,60 +317,17 @@ def clocked_client(tmp_path, llm, factory=None):
     return clock, make_client(tmp_path, clock, llm=llm, web_session_factory=factory or Factory(), tor_check=tor_up)
 
 
-def test_secret_reply_keeps_vault_alive_past_limit(tmp_path):
-    clock = None
-
-    def llm(messages, tools=None):
-        async def gen():
-            for part in ("a", "b", "c"):
-                clock.t += 550  # 1650 s total, never 600 s between events
-                yield "content", part
-        return gen()
-
-    clock, cm = clocked_client(tmp_path, llm)
-    with cm as c:
-        h = {"X-Vault-Token": unlocked(c)}
-        chat = c.post("/api/secret/chats", json={"title": "s", "web_mode": "off"}, headers=h).json()
-        ev = events(c.post(f"/api/secret/chats/{chat['id']}/messages", json={"content": "x"}, headers=h))
-        assert ev[-1] == ("done", True)
-        assert c.get("/api/vault").json()["unlocked"]
-        assert c.get(f"/api/secret/chats/{chat['id']}", headers=h).json()["messages"][-1]["content"] == "abc"
-
-
-def test_secret_web_turn_keeps_vault_alive_past_limit(tmp_path):
-    clock = None
-    rounds = [SEARCH, ANSWER]
-
-    def llm(messages, tools=None):
-        evs = rounds.pop(0)
-
-        async def gen():
-            for e in evs:
-                clock.t += 550
-                yield e
-        return gen()
-
-    clock, cm = clocked_client(tmp_path, llm)
-    with cm as c:
-        h = {"X-Vault-Token": unlocked(c)}
-        chat = c.post("/api/secret/chats", json={"title": "s", "web_mode": "auto"}, headers=h).json()
-        ev = events(c.post(f"/api/secret/chats/{chat['id']}/messages", json={"content": "x"}, headers=h))
-        assert ev[-1] == ("done", True)
-        assert c.get(f"/api/secret/chats/{chat['id']}", headers=h).json()["messages"][-1]["content"] == "the answer"
-
-
-def test_secret_reply_gap_over_limit_locks(tmp_path):
-    clock = None
+def test_locking_ends_a_secret_reply(tmp_path):
+    c = None
 
     def llm(messages, tools=None):
         async def gen():
             yield "content", "a"
-            clock.t += 700  # one gap past the idle limit
+            c.app.state.vault.lock()
             yield "content", "b"
         return gen()
 
-    clock, cm = clocked_client(tmp_path, llm)
-    with cm as c:
+    with make_client(tmp_path, Clock(), llm=llm) as c:
         h = {"X-Vault-Token": unlocked(c)}
         chat = c.post("/api/secret/chats", json={"title": "s", "web_mode": "off"}, headers=h).json()
         ev = events(c.post(f"/api/secret/chats/{chat['id']}/messages", json={"content": "x"}, headers=h))

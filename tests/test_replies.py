@@ -3,6 +3,7 @@ import asyncio
 import socket
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import pytest
@@ -12,7 +13,7 @@ from conftest import plain
 from privatechat.app import create_app
 from privatechat.crypto import FAST_KDF
 from privatechat.llm import LLMError
-from test_api import APP_TOKEN, PW, Clock, all_bytes, events, make_client, slots_ok, unlocked
+from test_api import APP_TOKEN, Clock, all_bytes, events, make_client, slots_ok, unlocked
 from test_api_web import SEARCH, Factory, ScriptLLM, in_thread, wait_pending, web_client
 
 
@@ -183,3 +184,34 @@ def test_closing_the_page_keeps_what_was_written(tmp_path):
     finally:
         srv.should_exit = True
         t.join(5)
+
+
+def test_replies_take_turns_on_the_model(tmp_path):
+    """llama-server has one slot. A request queued there would run into the read timeout,
+    so the next reply starts only when the one before it is finished."""
+    now, most = 0, 0
+
+    def llm(messages, tools=None, thinking=True):
+        async def gen():
+            nonlocal now, most
+            now += 1
+            most = max(most, now)
+            try:
+                for part in "abc":
+                    await asyncio.sleep(0.03)
+                    yield "content", part
+            finally:
+                now -= 1
+        return gen()
+
+    with make_client(tmp_path, Clock(), llm=llm) as c:
+        ids = [c.post("/api/chats", json={"title": t, "web_mode": "off"}).json()["id"] for t in "xy"]
+
+        def ask(i):
+            return events(c.post(f"/api/chats/{i}/messages", json={"content": "q"}))
+
+        with ThreadPoolExecutor(2) as pool:
+            both = list(pool.map(ask, ids))
+        assert most == 1
+        assert all(ev[-1] == ("done", True) for ev in both)
+        assert all(c.get(f"/api/chats/{i}").json()["messages"][-1]["content"] == "abc" for i in ids)

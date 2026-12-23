@@ -9,7 +9,7 @@ Without the password, they can't read what's inside.
 ![Private Chat window with an example chat](docs/screenshot.png)
 
 - **Local model:** Gemma 4 26B on llama.cpp. No account, no cloud.
-- **Encrypted vault:** Argon2id + AES-256-GCM, auto-lock, encrypted backup.
+- **Encrypted vault:** Argon2id + AES-256-GCM, encrypted backup. Open until you lock it, reload, or close the window.
 - **Files and pictures:** attach images, PDFs, text and code.
 - **Anonymous web access:** optional search and reading through Tor, with your approval.
 - **Everyday tools:** stop, edit, regenerate, versions, search, rename, your own instructions.
