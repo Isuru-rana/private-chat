@@ -49,7 +49,7 @@ def test_search_titles_and_text(place):
     b = c.post(base, json={"title": "Work"}, headers=h).json()
     c.post(f"{base}/{b['id']}/messages", json={"content": "Tell me about the ශ්‍රී ලංකා coast"}, headers=h)
     find = lambda q: c.post(f"{base}/search", json={"q": q}, headers=h).json()
-    assert [x["id"] for x in find("hOLIday")] == [a["id"]]
+    assert [(x["id"], x["snippet"]) for x in find("hOLIday")] == [(a["id"], "")]  # the title shows the match
     hit = find("zebra")
     assert [x["id"] for x in hit] == [b["id"]] and "Zebra" in hit[0]["snippet"]
     assert [x["id"] for x in find("ලංකා")] == [b["id"]]
