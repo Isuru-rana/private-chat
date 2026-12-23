@@ -50,6 +50,9 @@
 - **Browser back / forward** moves between normal chats. Secret chats are kept
   out of the browser's history on purpose.
 - **Drag and drop** works anywhere in the window.
+- **Replies continue when you open another chat.** The chat list shows "writing…" or "needs your OK" next to
+  them, and a web request waits up to 5 minutes for your answer. You can ask in up to 4 chats; Gemma writes
+  the replies one after another.
 - **Unsent text and files stay with their chat.** Locking the vault throws away unsent secret text, so it
   can't end up in a normal chat. Drafts live in the page's memory only.
 - **Search** looks through chat names and the text of the version on screen. Secret chats are searched only
@@ -58,13 +61,12 @@
 - **Links in replies are never opened.** Clicking one copies its address, because opening it would load the
   site without Tor, and the address could carry text from your chat. Pictures in replies are not loaded either.
 - **⚙ Settings:** instructions Gemma gets in every chat (stored unencrypted), extra instructions for secret
-  chats only (stored in the vault), the auto-lock time, and the vault backup.
+  chats only (stored in the vault), and the vault backup.
 - **Wrong passwords:** after 5 wrong tries in a row, each new attempt waits longer
   (2 s, 4 s … up to 60 s).
-- **Locking:** the 🔒 Lock button, 10 minutes idle (1 minute to 1 hour in Settings; time spent suspended
-  counts, typing a secret message counts as use),
-  reloading or closing the tab, or restarting the backend. The key exists only in
-  backend memory while the vault is unlocked.
+- **Locking:** the 🔒 Lock button, reloading or closing the tab, opening the app in a second tab, or
+  restarting the backend. **There is no idle timer:** an open vault stays open, also while the laptop sleeps,
+  until one of these happens. The key exists only in backend memory while the vault is unlocked.
 - **Leak hardening:**
   - Every response sends `Cache-Control: no-store`. The frontend uses no
     localStorage, sessionStorage, IndexedDB or cookies.

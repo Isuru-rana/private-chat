@@ -174,7 +174,7 @@ def test_secret_vault_locks_mid_pass(tmp_path):
 
     def lock_after_first(i):
         if i == 1:
-            clock.t += 601
+            c.app.state.vault.lock()
 
     notes = Notes(hook=lock_after_first)
     with client(tmp_path, notes=notes, clock=clock) as c:

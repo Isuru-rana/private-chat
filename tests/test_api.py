@@ -3,7 +3,6 @@ import re
 import json
 import logging
 import os
-import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -146,22 +145,13 @@ def test_throttle_429(client):
     assert r.status_code == 429 and r.json()["retry_after"] > 0
 
 
-def test_idle_lock_via_api(client, clock):
+def test_vault_stays_open_until_it_is_locked(client, clock):
     h = {"X-Vault-Token": unlocked(client)}
-    clock.t += 601
+    clock.t += 7 * 24 * 3600
+    assert client.get("/api/secret/chats", headers=h).status_code == 200
+    assert client.get("/api/vault").json()["unlocked"] is True
+    client.post("/api/vault/lock")
     assert client.get("/api/secret/chats", headers=h).status_code == 401
-    assert client.get("/api/vault").json()["unlocked"] is False
-
-
-def test_background_idle_lock(tmp_path, clock):
-    with make_client(tmp_path, clock, idle_poll=0.02) as c:
-        unlocked(c)
-        vault = c.app.state.vault
-        clock.t += 601
-        deadline = time.time() + 2
-        while vault._key is not None and time.time() < deadline:
-            time.sleep(0.02)
-        assert vault._key is None
 
 
 def test_error_without_text_saves_no_reply(tmp_path, clock):

@@ -10,8 +10,7 @@ const state = {
   current: null,        // { kind: "normal" | "secret", id: string | null }
   chat: null,           // the open chat as last loaded (messages on the visible path)
   contextInfo: {},      // chatId -> what Gemma could see on the last reply (memory only)
-  busy: false,
-  streaming: null,      // the reply being written: { kind, id, nodes on screen }
+  replies: new Set(),   // replies being written: { cur, nodes, asking } (see replyIn)
   pending: [],          // attachments waiting to be sent: { name, mime, data (base64) }
   drafts: new Map(),    // unsent text and files of the other chats: "kind:id" -> { text, pending }
   newWebMode: null,     // web mode and thinking chosen for a chat that is not saved yet
@@ -31,6 +30,7 @@ const MAX_FILES = 50;
 const MAX_IMAGES = 5;
 const MAX_TOTAL = 20 * 1024 * 1024;
 const MAX_PARTS = 5;
+const MAX_REPLIES = 4; // each holds a connection, and a browser opens only 6: Lock must always get one
 const COLLAPSE_AFTER = 6; // more files than this show as one summary line
 const MAX_IMAGE = 10 * 1024 * 1024;
 const MAX_FILE = 5 * 1024 * 1024;
@@ -113,7 +113,9 @@ function chatItem(chat, kind) {
   const title = document.createElement("span");
   title.className = "title";
   title.textContent = chat.title;
-  open.append(title);
+  const mark = document.createElement("span");
+  mark.className = "mark";
+  open.append(title, mark);
   if (chat.snippet) {
     const snippet = document.createElement("span");
     snippet.className = "snippet";
@@ -208,6 +210,7 @@ async function refreshLists() {
     nav.append(none);
   }
   $("secret-list").replaceChildren(...(state.token ? secret.map((c) => chatItem(c, "secret")) : []));
+  showReplies();
   if (focused) document.querySelector(`.chat-item[data-id="${focused}"] .open`)?.focus();
 }
 
@@ -363,7 +366,7 @@ function renderChips() {
 }
 
 function syncSend() {
-  $("send").disabled = state.busy || estimateParts(state.pending) > MAX_PARTS;
+  $("send").disabled = estimateParts(state.pending) > MAX_PARTS;
 }
 
 function readAsBase64(file) {
@@ -447,30 +450,58 @@ function takeDraftOut() {
 // A message that could not be sent goes back to the box of its own chat.
 function giveBack(cur, text, uploads) {
   if (!stillOpen(cur.kind)) return;
-  if (state.current === cur) {
-    $("input").value = [text, $("input").value].filter(Boolean).join("\n");
-    state.pending = [...uploads, ...state.pending];
-    renderChips();
-    autosize();
-  } else state.drafts.set(draftKey(cur), { text, pending: uploads });
+  const key = draftKey(cur);
+  const here = draftKey(state.current) === key;
+  const typed = here ? { text: $("input").value, pending: state.pending } : state.drafts.get(key);
+  const draft = {
+    text: [text, typed?.text].filter(Boolean).join("\n"),
+    pending: [...uploads, ...(typed?.pending || [])],
+  };
+  if (!here) return state.drafts.set(key, draft);
+  $("input").value = draft.text;
+  state.pending = draft.pending;
+  renderChips();
+  autosize();
 }
 
-// Approval cards that are on screen and unanswered: id -> chat kind. Leaving the chat removes the
-// cards, so they are answered as Deny first (otherwise the turn waits 5 minutes and Send stays off).
-const pendingApprovals = new Map();
+// ---------- replies being written ----------
 
-async function denyPendingApprovals() {
-  const open = [...pendingApprovals];
-  pendingApprovals.clear();
-  await Promise.all(
-    open.map(([id, kind]) =>
-      api("/api/web/approve", { method: "POST", body: { id, allow: false }, secret: kind === "secret" }).catch(() => {}),
-    ),
-  );
+// Several chats can have a reply on the way. Each keeps its own page nodes and approval cards, so leaving
+// a chat never answers, stops or loses anything: openChat puts them back.
+// `cur` is the state.current the message was sent from. Its id is null until a new chat is saved.
+const sameChat = (a, b) => a === b || Boolean(a && b && a.id && a.kind === b.kind && a.id === b.id);
+const replyIn = (cur) => [...state.replies].find((r) => sameChat(r.cur, cur));
+
+function startReply(cur) {
+  if (state.replies.size >= MAX_REPLIES) {
+    showAttachError(`${MAX_REPLIES} chats are waiting for a reply already. Send this when one is finished.`);
+    return null;
+  }
+  const reply = { cur, nodes: null, asking: new Set() };
+  state.replies.add(reply);
+  showReplies();
+  return reply;
+}
+
+function endReply(reply) {
+  state.replies.delete(reply);
+  showReplies();
+}
+
+// Send or Stop for the open chat, and a mark on every chat with a reply on the way.
+function showReplies() {
+  const here = replyIn(state.current);
+  $("send").hidden = Boolean(here);
+  $("stop").hidden = !here;
+  $("stop").disabled = Boolean(here?.stopping);
+  for (const li of document.querySelectorAll(".chat-item")) {
+    const r = [...state.replies].find((x) => x.cur.id === li.dataset.id);
+    const mark = li.querySelector(".mark");
+    if (mark) mark.textContent = !r ? "" : r.asking.size ? "needs your OK" : "writing…";
+  }
 }
 
 function newChat(kind = "normal", push = true) {
-  denyPendingApprovals();
   putDraftAway();
   state.current = { kind, id: null };
   state.chat = null;
@@ -486,12 +517,17 @@ function newChat(kind = "normal", push = true) {
 }
 
 async function fetchChat(kind, id) {
-  const resp = await api(`${base(kind)}/${id}`, { secret: kind === "secret" });
-  return resp.ok ? resp.json() : null;
+  for (;;) {
+    const before = replyIn({ kind, id })?.nodes;
+    const resp = await api(`${base(kind)}/${id}`, { secret: kind === "secret" });
+    if (!resp.ok) return null;
+    const chat = await resp.json();
+    // A message was saved or a reply finished meanwhile: this copy may lack it, so load it again.
+    if (replyIn({ kind, id })?.nodes === before) return chat;
+  }
 }
 
 async function openChat(kind, id, push = true) {
-  if (state.current?.kind !== kind || state.current?.id !== id) denyPendingApprovals();  // re-clicking this chat keeps its card
   const chat = await fetchChat(kind, id);
   if (!chat) {
     if (kind === "normal" && !push) newChat("normal", false);
@@ -536,7 +572,7 @@ function versionNav(m) {
   nav.className = "versions";
   const go = (delta) => async () => {
     const target = m.sibling_ids[m.version - 1 + delta];
-    if (!target || state.busy) return;
+    if (!target || replyIn(state.current)) return;
     const { kind, id } = state.current;
     const resp = await api(`${base(kind)}/${id}/switch`, {
       method: "POST",
@@ -613,8 +649,9 @@ function renderChat(chat, errorText = null) {
   renderMessages(chat.messages);
   const index = chat.messages.length - 1;
   const last = chat.messages[index];
-  if (last && state.streaming?.id === chat.id) {
-    $("messages").append(...state.streaming.nodes); // back in a chat whose reply is still being written
+  const reply = replyIn(state.current);
+  if (reply) {
+    if (reply.nodes) $("messages").append(...reply.nodes); // back in a chat whose reply is still being written
   } else if (last && (last.role === "user" || errorText)) {
     // the reply failed, or never arrived
     const row = document.createElement("div");
@@ -628,7 +665,7 @@ function renderChat(chat, errorText = null) {
 }
 
 function startEdit(index) {
-  if (state.busy) return;
+  if (replyIn(state.current)) return;
   const m = state.chat.messages[index];
   renderMessages(state.chat.messages.slice(0, index));
   if (m.attachments?.length) addMessage("user", "", m.attachments);
@@ -749,7 +786,7 @@ function openReader(src) {
   $("reader-dialog").showModal();
 }
 
-function approvalCard(req, kind, chatId) {
+function approvalCard(req, kind) {
   const card = document.createElement("div");
   card.className = "approval";
   card.setAttribute("role", "group");
@@ -786,9 +823,7 @@ function approvalCard(req, kind, chatId) {
   }
   const row = document.createElement("div");
   row.className = "row";
-  pendingApprovals.set(req.id, kind);
   const answer = async (allow) => {
-    pendingApprovals.delete(req.id);
     for (const b of row.querySelectorAll("button")) b.disabled = true;
     const body = { id: req.id, allow };
     if (allow && field) body.query = field.value;
@@ -823,6 +858,7 @@ function webMode() {
 const thinkingOn = () => (state.current?.id ? state.chat?.thinking : state.newThinking) ?? true;
 
 function updateChatButtons() {
+  showReplies();
   const on = thinkingOn();
   $("think-btn").setAttribute("aria-pressed", String(on));
   $("think-btn").title = on ? "Thinking on: better answers, slower" : "Thinking off: quick answers";
@@ -882,7 +918,9 @@ const setWebMode = (mode) => setChatOption("web", { mode }, "web_mode", "newWebM
 const setThinking = (on) => setChatOption("thinking", { on }, "thinking", "newThinking", on);
 
 // Stream a reply into the page, then reload the chat so ids and versions are current.
-async function streamReply(resp, chatId, kind) {
+async function streamReply(resp, reply) {
+  const { cur } = reply;
+  const { kind, id: chatId } = cur;
   if (!resp.ok) {
     const detail = (await resp.json().catch(() => ({}))).detail;
     throw new Error(typeof detail === "string" ? detail : `request failed (${resp.status})`);
@@ -892,15 +930,19 @@ async function streamReply(resp, chatId, kind) {
   const live = document.createElement("div");
   live.className = "web-live";
   live.hidden = true;
-  const streaming = (state.streaming = { kind, id: chatId, nodes: [holder, live] });
+  reply.nodes = [holder, live];
   // Another chat may have been opened, or the vault locked, while the message was on its way:
   // the reply is drawn only in its own chat. renderChat puts it there when that chat is opened again.
-  if (state.current.kind === kind && state.current.id === chatId && stillOpen(kind)) {
+  if (state.current === cur && stillOpen(kind)) {
     const follow = atBottom();
     $("empty").hidden = true;
     $("messages").append(holder, live);
     if (follow) toBottom();
+  } else if (sameChat(state.current, cur)) {
+    // left and opened again before the message was saved: that page doesn't have it yet
+    fetchChat(kind, chatId).then((chat) => chat && sameChat(state.current, cur) && renderChat(chat)).catch(() => {});
   }
+  refreshLists(); // a new chat is in the list from now on, not only when its reply is finished
   const cards = new Map();
   const steps = [];
   let reasoning = "";
@@ -968,15 +1010,18 @@ async function streamReply(resp, chatId, kind) {
           continue;
         }
         if (ev === "approval") {
-          const card = approvalCard(data, kind, chatId);
+          const card = approvalCard(data, kind);
           cards.set(data.id, card);
+          reply.asking.add(data.id);
+          showReplies();
           live.append(card);
           live.hidden = false;
           card.scrollIntoView({ block: "end" }); // it needs an answer, so show it wherever the reader is
           continue;
         }
         if (ev === "approval_done") {
-          pendingApprovals.delete(data.id);
+          reply.asking.delete(data.id);
+          showReplies();
           cards.get(data.id)?.remove();
           cards.delete(data.id);
           continue;
@@ -992,31 +1037,33 @@ async function streamReply(resp, chatId, kind) {
       }
     }
   } finally {
-    for (const id of cards.keys()) pendingApprovals.delete(id);
-    for (const c of cards.values()) c.remove();
     live.remove();
-    if (state.streaming === streaming) state.streaming = null;
+    reply.asking.clear();
+    reply.nodes = null; // from here on the saved chat has it all
   }
-  if (state.current.id === chatId) {
-    const chat = await fetchChat(kind, chatId);
-    if (chat && state.current.id === chatId) {
-      const stay = atBottom() ? null : $("messages").scrollTop;
-      renderChat(chat, error);
-      if (stay !== null) $("messages").scrollTop = stay;
-    }
+  const chat = sameChat(state.current, cur) ? await fetchChat(kind, chatId) : null;
+  endReply(reply);
+  if (chat && sameChat(state.current, cur)) {
+    const stay = atBottom() ? null : $("messages").scrollTop;
+    renderChat(chat, error);
+    if (stay !== null) $("messages").scrollTop = stay;
   }
   refreshLists();
 }
 
 // edit / regenerate / retry an earlier point of the open chat
 async function runTurn(mode, index, newText = "") {
-  if (state.busy || !state.chat) return;
-  const { kind, id } = state.current;
-  const msgs = state.chat.messages;
+  const cur = state.current;
+  if (replyIn(cur) || !state.chat) return;
+  const { kind, id } = cur;
+  const opened = state.chat;
+  const msgs = opened.messages;
   const m = msgs[index];
+  if (mode === "edit" && !newText.trim() && !m.attachments?.length) return;
+  const reply = startReply(cur);
+  if (!reply) return;
   let path, body;
   if (mode === "edit") {
-    if (!newText.trim() && !m.attachments?.length) return;
     renderMessages(msgs.slice(0, index));
     addMessage("user", newText, m.attachments || []);
     path = "messages";
@@ -1029,22 +1076,23 @@ async function runTurn(mode, index, newText = "") {
     body = { parent: msgs[userIndex].id };
   }
   toBottom();
-  setBusy(true);
   try {
     const resp = await api(`${base(kind)}/${id}/${path}`, { method: "POST", body, secret: kind === "secret" });
-    await streamReply(resp, id, kind);
+    await streamReply(resp, reply);
   } catch (err) {
+    endReply(reply);
     if (err.message !== "locked") {
-      if (state.current.id === id) renderChat(state.chat);
+      if (sameChat(state.current, cur)) renderChat(state.chat || opened);
       showAttachError(err.message);
     }
   } finally {
-    setBusy(false);
+    endReply(reply);
   }
 }
 
 // `cur` is the chat the message belongs to, even if another chat is opened while it is being sent.
-async function send(cur, text, uploads, accepted) {
+async function send(reply, text, uploads, accepted) {
+  const { cur } = reply;
   const { kind } = cur;
   const secret = kind === "secret";
   const here = () => state.current === cur;
@@ -1074,39 +1122,35 @@ async function send(cur, text, uploads, accepted) {
       toBottom();
     }
   }
-  await streamReply(resp, cur.id, kind);
-}
-
-function setBusy(on) {
-  state.busy = on;
-  $("send").hidden = on;
-  $("stop").hidden = !on;
-  $("stop").disabled = false;
-  syncSend();
+  await streamReply(resp, reply);
 }
 
 // The reply ends on the server too, and what was written so far is kept.
 async function stopReply() {
-  if (!state.streaming) return;
-  const { kind, id } = state.streaming;
-  $("stop").disabled = true;
+  const reply = replyIn(state.current);
+  if (!reply?.cur.id) return;
+  const { kind, id } = reply.cur;
+  reply.stopping = true;
+  showReplies();
   try {
     const resp = await api(`${base(kind)}/${id}/stop`, { method: "POST", secret: kind === "secret" });
-    if (!resp.ok || !(await resp.json()).stopped) $("stop").disabled = false;
+    reply.stopping = resp.ok && (await resp.json()).stopped;
   } catch {
-    $("stop").disabled = false;
+    reply.stopping = false;
   }
+  showReplies();
 }
 
 // ---------- vault ----------
 
 function lockUI() {
   if (state.pwMode === "change") closePasswordDialog();
-  pendingApprovals.clear(); // the server denies secret approvals itself on lock
   state.token = null;
-  if (state.streaming?.kind === "secret") {
-    for (const node of state.streaming.nodes) node.replaceChildren(), node.remove();
-    state.streaming = null;
+  // The server ends secret replies itself on lock, and denies what they were asking for.
+  for (const reply of state.replies) {
+    if (reply.cur.kind !== "secret") continue;
+    for (const node of reply.nodes || []) node.replaceChildren(), node.remove();
+    state.replies.delete(reply);
   }
   state.contextInfo = {};
   for (const key of state.drafts.keys()) if (key.startsWith("secret:")) state.drafts.delete(key);
@@ -1124,7 +1168,6 @@ function lockUI() {
 }
 
 async function lockVault() {
-  await denyPendingApprovals();
   await api("/api/vault/lock", { method: "POST" });
   lockUI();
 }
@@ -1222,7 +1265,6 @@ async function submitWipe(e) {
   if ($("wipe-confirm").value !== "WIPE") return;
   $("wipe-ok").disabled = true;
   try {
-    await denyPendingApprovals();
     const resp = await api("/api/vault/wipe", { method: "POST", body: { confirm: "WIPE" } });
     if (!resp.ok) throw new Error("wipe failed");
     $("wipe-dialog").close();
@@ -1253,7 +1295,6 @@ async function openSettings() {
   $("set-secret").hidden = !secret;
   if (secret) {
     $("set-secret-instructions").value = secret.instructions;
-    $("set-idle").value = String(secret.idle_minutes);
   }
   $("settings-dialog").showModal();
 }
@@ -1263,8 +1304,7 @@ async function saveSettings(e) {
   try {
     const calls = [["/api/settings", { instructions: $("set-instructions").value }, false]];
     if (state.token) {
-      const body = { instructions: $("set-secret-instructions").value, idle_minutes: Number($("set-idle").value) };
-      calls.push(["/api/secret/settings", body, true]);
+      calls.push(["/api/secret/settings", { instructions: $("set-secret-instructions").value }, true]);
     }
     for (const [path, body, secret] of calls) {
       const resp = await api(path, { method: "PUT", body, secret });
@@ -1362,34 +1402,28 @@ function autosize() {
 async function onSubmit(e) {
   e.preventDefault();
   const text = $("input").value.trim();
-  if ((!text && !state.pending.length) || state.busy) return;
+  if (!text && !state.pending.length) return;
   if (estimateParts(state.pending) > MAX_PARTS) return; // Enter bypasses the disabled Send button
   const uploads = state.pending;
   if (!state.current) state.current = { kind: "normal", id: null };
   const cur = state.current;
-  let accepted = false;
-  setBusy(true);
+  if (replyIn(cur)) return;
   showAttachError("");
+  const reply = startReply(cur);
+  if (!reply) return;
+  let accepted = false;
   emptyComposer(); // at once, so the next message can be typed while Gemma answers
   try {
-    await send(cur, text, uploads, () => (accepted = true));
+    await send(reply, text, uploads, () => (accepted = true));
   } catch (err) {
     if (err.message !== "locked") {
       if (!accepted) giveBack(cur, text, uploads);
       showAttachError(err.message);
     }
   } finally {
-    setBusy(false);
+    endReply(reply);
   }
 }
-
-// Typing a long secret message sends nothing, so tell the vault it is in use.
-let lastTouch = 0;
-document.addEventListener("input", () => {
-  if (state.current?.kind !== "secret" || !state.token || Date.now() - lastTouch < 20000) return;
-  lastTouch = Date.now();
-  api("/api/vault/touch", { method: "POST", secret: true }).catch(() => {});
-});
 
 function wireInput() {
   $("input").addEventListener("input", autosize);
@@ -1522,7 +1556,7 @@ window.addEventListener("pagehide", () => {
   }
 });
 
-// The backend auto-locks after idle time; mirror that so secret text doesn't stay on screen.
+// A second window locks the vault when it opens; follow that, so secret text doesn't stay on this screen.
 setInterval(async () => {
   if (!state.token) return;
   try {

@@ -7,8 +7,13 @@ FREE_ATTEMPTS = 5
 MAX_DELAY = 60.0
 
 
+def boottime() -> float:
+    """Clock that keeps counting while the laptop is suspended (unlike monotonic)."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME)
+
+
 class Throttle:
-    def __init__(self, clock: Callable[[], float] = time.monotonic):
+    def __init__(self, clock: Callable[[], float] = boottime):
         self.clock = clock
         self.failures = 0
         self._until = 0.0

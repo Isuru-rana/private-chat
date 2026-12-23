@@ -12,6 +12,7 @@ from privatechat.app import create_app
 from privatechat.crypto import FAST_KDF
 from privatechat.llm import LLMError
 from test_api import APP_TOKEN, PW, Clock, all_bytes, slots_ok
+from test_api_web import Factory, call
 
 sync_api = pytest.importorskip("playwright.sync_api")
 expect = sync_api.expect
@@ -29,7 +30,14 @@ class ScriptedLLM:
         self.thinking.append(thinking)
         last = messages[-1]["content"]
         last = last if isinstance(last, str) else last[0]["text"]
-        if "HOLD" in last:
+        if "WEB" in last or messages[-1]["role"] == "tool":
+            if tools and messages[-1]["role"] != "tool":
+                while "LATE" in last and not self.release.is_set():
+                    await asyncio.sleep(0.02)
+                yield "tool_calls", [call("c1", "web_search", query="q1")]
+            else:
+                yield "content", f"answer from {last}"
+        elif "HOLD" in last:
             yield "content", "\n\n".join(f"line {i}" for i in range(60))
             while not self.release.is_set():
                 await asyncio.sleep(0.02)
@@ -45,6 +53,7 @@ class App:
     def __init__(self, data, port, api, llm, clock):
         self.data, self.api, self.llm, self.clock = data, api, llm, clock
         self.url = f"http://127.0.0.1:{port}/?k={APP_TOKEN}"
+        self.tor = False
 
     def on_disk(self, text):
         return text.encode() in all_bytes(self.data)
@@ -57,20 +66,21 @@ def app(tmp_path):
         port = s.getsockname()[1]
     llm, clock = ScriptedLLM(), Clock()
 
-    async def no_tor():
-        return False
+    async def tor():
+        return running.tor
 
     async def counter(text):
         return len(text) // 3 + 1
 
-    api = create_app(tmp_path, kdf=FAST_KDF, llm=llm, clock=clock, slots_check=slots_ok, tor_check=no_tor,
-                     counter=counter, app_token=APP_TOKEN)
+    api = create_app(tmp_path, kdf=FAST_KDF, llm=llm, clock=clock, slots_check=slots_ok, tor_check=tor,
+                     counter=counter, app_token=APP_TOKEN, web_session_factory=Factory())
+    running = App(tmp_path, port, api, llm, clock)
     srv = uvicorn.Server(uvicorn.Config(api, host="127.0.0.1", port=port, log_level="error"))
     t = threading.Thread(target=srv.run, daemon=True)
     t.start()
     while not srv.started:
         time.sleep(0.02)
-    yield App(tmp_path, port, api, llm, clock)
+    yield running
     llm.release.set()
     srv.should_exit = True
     t.join(5)
@@ -149,11 +159,11 @@ def test_locking_clears_a_secret_draft(app, page):
     assert not app.on_disk("DRAFT-CANARY")
 
 
-def test_auto_lock_clears_a_secret_draft(app, page):
+def test_a_lock_from_elsewhere_clears_a_secret_draft(app, page):
     open_vault(page)
     page.click("#new-secret")
     page.fill("#input", "DRAFT-CANARY")
-    app.clock.t += 601
+    app.api.state.vault.lock()  # e.g. a second window was opened: a new page always locks
     page.evaluate("refreshLists()")  # any request notices the lock
     expect(page.locator("#secret-entry")).to_be_visible()
     expect(page.locator("#input")).to_have_value("")
@@ -192,18 +202,6 @@ def test_drafts_stay_with_their_chat(app, page):
     expect(page.locator("#chips .chip")).to_have_count(1)
     page.click("#lock-btn")
     expect(page.locator("#input")).to_have_value("normal draft")  # only secret drafts are dropped
-
-
-def test_typing_a_secret_message_keeps_the_vault_open(app, page):
-    open_vault(page)
-    page.click("#new-secret")
-    time.sleep(0.4)  # let the chat list finish loading: those requests count as use too
-    app.clock.t += 300
-    before = app.api.state.vault._last
-    time.sleep(0.2)
-    assert app.api.state.vault._last == before < app.clock.t
-    page.type("#input", "a")
-    assert wait(lambda: app.api.state.vault._last > before)
 
 
 # ---------- while a reply is written ----------
@@ -266,6 +264,141 @@ def test_coming_back_to_a_chat_shows_the_reply_being_written(app, page):
     page.click(".chat-item .open")
     expect(page.locator(".msg.assistant")).to_contain_text("line 59")
     expect(page.locator(".msg.error")).to_have_count(0)
+
+
+def open_chat(page, title):
+    page.locator(".chat-item", has_text=title).locator(".open").click()
+
+
+def test_a_web_request_waits_while_another_chat_is_open(app, page):
+    app.tor = True
+    send(page, "WEB question")
+    expect(page.locator(".approval")).to_be_visible()
+    page.click("#new-chat")
+    expect(page.locator(".approval")).to_have_count(0)
+    expect(page.locator(".chat-item .mark")).to_have_text("needs your OK")
+    open_chat(page, "WEB question")
+    page.locator(".approval button", has_text="Allow").click()
+    expect(page.locator(".msg.assistant")).to_contain_text("answer from result for q1")
+    expect(page.locator(".chat-item .mark")).to_be_empty()
+
+
+def test_a_web_request_that_comes_while_away_can_still_be_allowed(app, page):
+    app.tor = True
+    send(page, "WEB LATE question")
+    expect(page.locator(".msg.user")).to_be_visible()
+    page.click("#new-chat")
+    expect(page.locator(".chat-item .mark")).to_have_text("writing…")
+    app.llm.release.set()
+    expect(page.locator(".chat-item .mark")).to_have_text("needs your OK")
+    open_chat(page, "WEB LATE")
+    page.locator(".approval button", has_text="Allow").click()
+    expect(page.locator(".msg.assistant")).to_contain_text("answer from result for q1")
+
+
+def test_a_second_chat_can_be_asked_during_a_reply(app, page):
+    send(page, "HOLD on")
+    expect(page.locator(".msg.assistant")).to_contain_text("line 59")
+    page.click("#new-chat")
+    expect(page.locator("#stop")).to_be_hidden()
+    send(page, "hello")  # Gemma writes one reply at a time: this one waits its turn
+    expect(page.locator(".msg.assistant")).to_contain_text("Waiting for the reply in another chat")
+    open_chat(page, "HOLD on")
+    expect(page.locator("#stop")).to_be_visible()
+    app.llm.release.set()
+    expect(page.locator(".msg.assistant")).to_contain_text("THE-END")
+    idle(page)
+    open_chat(page, "hello")
+    expect(page.locator(".msg.user")).to_have_text("hello")
+    expect(page.locator(".msg.assistant")).to_contain_text("Hi")
+    expect(page.locator("#messages")).not_to_contain_text("line")
+
+
+@pytest.mark.parametrize("title", ["question", "first"])
+def test_coming_back_before_the_message_is_saved(app, page, title):
+    if title == "first":
+        send(page, "first")
+        idle(page)
+    else:
+        send(page, "other")
+        idle(page)
+        page.click("#new-chat")
+    held = []
+    page.route("**/messages", lambda route: held.append(route))
+    send(page, "HOLD question")
+    assert wait(lambda: page.wait_for_timeout(20) or held)
+    page.click("#new-chat")
+    open_chat(page, "HOLD question" if title == "question" else "first")
+    expect(page.locator("#stop")).to_be_visible()
+    held[0].continue_()
+    expect(page.locator(".msg.user").last).to_have_text("HOLD question")
+    expect(page.locator(".msg.assistant").last).to_contain_text("line 59")
+    expect(page.locator(".msg.error")).to_have_count(0)
+    app.llm.release.set()
+    expect(page.locator(".msg.assistant").last).to_contain_text("THE-END")
+
+
+def test_a_reply_that_ends_while_its_chat_is_opening_is_shown(app, page):
+    send(page, "HOLD on")
+    expect(page.locator(".msg.assistant")).to_contain_text("line 59")
+    page.click("#new-chat")
+    held = []
+
+    def hold_first(route):
+        if route.request.method != "GET" or held:
+            return route.continue_()
+        held.append((route, route.fetch()))  # the chat as it was before the reply was saved
+
+    page.route("**/api/chats/*", hold_first)
+    open_chat(page, "HOLD on")
+    assert wait(lambda: page.wait_for_timeout(20) or held)
+    app.llm.release.set()
+    expect(page.locator(".chat-item .mark")).to_be_empty()
+    held[0][0].fulfill(response=held[0][1])
+    expect(page.locator(".msg.assistant")).to_contain_text("THE-END")
+    expect(page.locator(".msg.error")).to_have_count(0)
+
+
+def test_a_failed_message_goes_back_to_its_own_chat(app, page):
+    send(page, "first")
+    idle(page)
+    held = []
+    page.route("**/messages", lambda route: held.append(route))
+    send(page, "lost words")
+    assert wait(lambda: page.wait_for_timeout(20) or held)
+    page.click("#new-chat")
+    open_chat(page, "first")
+    expect(page.locator(".msg.user")).to_have_text("first")
+    page.fill("#input", "next words")
+    held[0].abort()
+    expect(page.locator("#input")).to_have_value("lost words\nnext words")
+
+
+def test_only_a_few_chats_can_wait_for_replies(app, page):
+    # a browser keeps at most 6 connections open to the app: replies must never use them all up,
+    # or the Lock button would have to wait for them
+    open_vault(page)
+    for i in range(4):
+        page.click("#new-chat")
+        send(page, f"HOLD {i}")
+        expect(page.locator(".msg.assistant")).to_contain_text("line 59" if i == 0 else "Waiting")
+    page.click("#new-chat")
+    send(page, "one more")
+    expect(page.locator("#attach-error")).to_contain_text("4 chats")
+    expect(page.locator("#input")).to_have_value("one more")
+    page.click("#lock-btn")
+    expect(page.locator("#secret-entry")).to_be_visible()
+
+
+def test_locking_leaves_a_normal_reply_alone(app, page):
+    app.tor = True
+    send(page, "WEB question")
+    expect(page.locator(".approval")).to_be_visible()
+    open_vault(page)
+    page.click("#lock-btn")
+    expect(page.locator("#secret-entry")).to_be_visible()
+    page.locator(".approval button", has_text="Allow").click()
+    expect(page.locator(".msg.assistant")).to_contain_text("answer from result for q1")
 
 
 def test_a_secret_reply_never_shows_in_another_chat(app, page):
@@ -488,13 +621,11 @@ def test_settings(app, page):
     page.click("#settings-btn")
     expect(page.locator("#set-instructions")).to_have_value("Be brief.")
     page.fill("#set-secret-instructions", "INSTR-CANARY")
-    page.select_option("#set-idle", "30")
     page.click("#set-ok")
     expect(page.locator("#settings-dialog")).to_be_hidden()
-    assert app.api.state.vault.idle_seconds == 1800
     page.click("#settings-btn")
     expect(page.locator("#set-secret-instructions")).to_have_value("INSTR-CANARY")
-    app.clock.t += 3600
+    app.api.state.vault.lock()
     page.evaluate("refreshLists()")
     expect(page.locator("#settings-dialog")).to_be_hidden()  # locking closes it
     expect(page.locator("#set-secret-instructions")).to_have_value("")

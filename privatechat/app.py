@@ -25,8 +25,8 @@ from .crypto import DEFAULT_KDF, KdfParams, WrongPassword, looks_like_vault
 from . import agent, context, files
 from .llm import MAX_TOKENS, LLMError, complete, count_tokens, slots_disabled, stream_chat
 from .store import NormalStore
-from .throttle import Throttle
-from .vault import Vault, VaultLocked, boottime
+from .throttle import Throttle, boottime
+from .vault import Vault, VaultLocked
 from .web.net import isolation_for_chat, tor_client, tor_reachable
 from .web.tools import WebSession, normalize_url, urls_in_text
 
@@ -71,7 +71,6 @@ class Instructions(BaseModel):
 
 class SecretSettings(BaseModel):
     instructions: str
-    idle_minutes: int
 
 
 class WebMode(BaseModel):
@@ -230,7 +229,6 @@ def create_app(
     llm: Callable[[list[dict]], AsyncIterator[tuple[str, str]]] = stream_chat,
     clock: Callable[[], float] = boottime,
     slots_check: Callable = slots_disabled,
-    idle_poll: float = 5.0,
     allowed_hosts: list[str] = ("127.0.0.1", "localhost"),
     counter: Callable[[str], Awaitable[int]] = count_tokens,
     summarizer: Callable[..., Awaitable[str]] = complete,
@@ -250,11 +248,22 @@ def create_app(
     data_dir.mkdir(parents=True, exist_ok=True)
     os.chmod(data_dir, 0o700)  # normal chats are plaintext: keep other local users out
     store = NormalStore(data_dir / "chats.db")
-    vault = Vault(data_dir / "vault.bin", kdf=kdf, clock=clock)
+    vault = Vault(data_dir / "vault.bin", kdf=kdf)
     throttle = Throttle(clock=clock)
     session = {"token": None}
     unlock_lock = asyncio.Lock()  # one unlock attempt at a time, so the throttle can't be raced
     approvals: dict[str, tuple[asyncio.Future, str, bool]] = {}  # id -> (future, chat_id, secret)
+    model_turn = asyncio.Lock()  # llama-server has one slot; a request queued there would hit the read timeout
+
+    async def in_turn(messages: list[dict], **options):
+        async with model_turn, contextlib.aclosing(llm(messages, **options)) as events:
+            async for ev in events:
+                yield ev
+
+    async def summarize(*args, **options) -> str:
+        async with model_turn:
+            return await summarizer(*args, **options)
+
     running: dict[tuple[bool, str], set[asyncio.Task]] = {}  # (secret, chat_id) -> replies being written
 
     def deny_secret_approvals() -> None:
@@ -272,18 +281,9 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        async def idle_watch():
-            while True:
-                await asyncio.sleep(idle_poll)
-                if not vault.is_unlocked:  # also runs the idle check
-                    session["token"] = None
-                    deny_secret_approvals()
-
-        task = asyncio.create_task(idle_watch())
         try:
             yield
         finally:
-            task.cancel()
             end_session()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -392,7 +392,7 @@ def create_app(
             finally:
                 approvals.pop(aid, None)
             await q.put(("sse", _sse("approval_done", {"id": aid})))
-            if secret and not vault.keep_alive():
+            if secret and not vault.is_unlocked:
                 raise VaultLocked()  # locked while waiting: stop the turn, touch nothing more
             return verdict
 
@@ -403,7 +403,7 @@ def create_app(
                     count=count_text, budget=context_budget, files=ft, outside=outside, trace=trace,
                     max_rounds=6 if mode != "off" else FILE_MAX_ROUNDS,
                 ):
-                    if secret and not vault.keep_alive():
+                    if secret and not vault.is_unlocked:
                         raise VaultLocked()  # locked mid-turn: no further rounds or fetches
                     if kind == "content":
                         trace["text"].append(val)
@@ -451,11 +451,11 @@ def create_app(
         names = [a["name"] for a in texts]
         notes = []
         for k, part in enumerate(parts, 1):
-            if secret and not vault.keep_alive():
+            if secret and not vault.is_unlocked:
                 raise VaultLocked()
             yield _sse("status", f"Reading part {k} of {len(parts)}…")
-            notes.append(await summarizer(files.notes_prompt(part, k, len(parts), names), max_tokens=files.NOTE_TOKENS))
-        if secret and not vault.keep_alive():
+            notes.append(await summarize(files.notes_prompt(part, k, len(parts), names), max_tokens=files.NOTE_TOKENS))
+        if secret and not vault.is_unlocked:
             raise VaultLocked()
         await asyncio.to_thread(st.save_notes, chat_id, user["id"], notes)
 
@@ -487,7 +487,7 @@ def create_app(
     ) -> StreamingResponse:
         # what this reply has produced so far; a reply that is cut off is saved from here
         trace: dict = {"text": [], "steps": [], "sources": [], "session": None, "saved": False}
-        model = llm if thinking else functools.partial(llm, thinking=False)
+        model = in_turn if thinking else functools.partial(in_turn, thinking=False)
 
         def finish(text: str, extra: dict | None = None) -> None:
             meta = dict(extra or {})
@@ -509,6 +509,8 @@ def create_app(
                 log.warning("could not keep a partial reply (%s)", type(e).__name__)
 
         async def turn():
+            if model_turn.locked():
+                yield _sse("status", "Waiting for the reply in another chat…")
             notes = await asyncio.to_thread(st.notes, chat_id)
             # every user message of the turn being answered (after the last reply): a failed
             # pass on an earlier one is read again here, not left unread
@@ -536,7 +538,7 @@ def create_app(
                 yield _sse("status", "Summarizing earlier messages…")
                 prev, rest = plan.needs_summary
                 try:
-                    text = await summarizer(context.summary_prompt(prev, rest), max_tokens=SUMMARY_MAX_TOKENS)
+                    text = await summarize(context.summary_prompt(prev, rest), max_tokens=SUMMARY_MAX_TOKENS)
                 except LLMError:
                     log.warning("could not summarize older messages; sending recent ones only")
                     text = ""
@@ -563,12 +565,13 @@ def create_app(
                 trace["steps"].append(dict(TOR_DOWN))
                 turn_mode = "off"
             if turn_mode == "off" and ft is None:
-                async for kind, text in model(msgs):
-                    if secret and not vault.keep_alive():
-                        raise VaultLocked()  # a streaming secret reply counts as use
-                    if kind == "content":
-                        trace["text"].append(text)
-                    yield _sse(kind, text)
+                async with contextlib.aclosing(model(msgs)) as events:
+                    async for kind, text in events:
+                        if secret and not vault.is_unlocked:
+                            raise VaultLocked()
+                        if kind == "content":
+                            trace["text"].append(text)
+                        yield _sse(kind, text)
                 finish("".join(trace["text"]))
                 return
             final = None
@@ -683,13 +686,6 @@ def create_app(
         end_session()
         return {"ok": True}
 
-    @app.post("/api/vault/touch", dependencies=[Depends(require_token)])
-    def vault_touch():
-        """Typing a long secret message counts as use."""
-        if not vault.keep_alive():
-            raise VaultLocked()
-        return {"ok": True}
-
     @app.get("/api/vault/backup", dependencies=[Depends(require_token)])
     def vault_backup():
         return Response(vault.backup(), media_type="application/octet-stream")
@@ -766,7 +762,7 @@ def create_app(
 
     @app.put("/api/secret/settings", dependencies=[Depends(require_token)])
     def put_secret_settings(body: SecretSettings):
-        return checked(vault.save_settings, body.instructions, body.idle_minutes)
+        return checked(vault.save_settings, body.instructions)
 
     # --- chats (same routes for normal and secret; secret ones need the vault token) ---
 

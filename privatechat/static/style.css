@@ -64,6 +64,8 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .chat-item.active { background: var(--side-active); }
 .chat-item .title, .chat-item .snippet { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .chat-item .snippet { color: var(--muted); font-size: 12px; }
+.chat-item .mark { display: block; color: var(--accent); font-size: 12px; }
+.chat-item .mark:empty { display: none; }
 .chat-item .del, .chat-item .ren {
   opacity: 0;
   background: none;

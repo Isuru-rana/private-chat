@@ -1,5 +1,6 @@
 """Agent tool loop: model rounds -> web tool calls -> results back -> final answer."""
 import base64
+import contextlib
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 
@@ -87,13 +88,14 @@ async def run_turn(messages: list[dict], *, llm, session: WebSession | None, mod
             tools = None
         content, calls = "", []
         because = outside  # what this round's calls may have been influenced by (set before they ran)
-        async for kind, val in llm(msgs, tools=tools):
-            if kind == "tool_calls":
-                calls = val
-                continue
-            if kind == "content":
-                content += val
-            yield kind, val
+        async with contextlib.aclosing(llm(msgs, tools=tools)) as events:
+            async for kind, val in events:
+                if kind == "tool_calls":
+                    calls = val
+                    continue
+                if kind == "content":
+                    content += val
+                yield kind, val
         if not tools or not calls:
             break
         msgs.append({"role": "assistant", "content": content, "tool_calls": [

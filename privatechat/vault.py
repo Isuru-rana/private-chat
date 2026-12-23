@@ -17,12 +17,6 @@ from .tree import annotate_path, latest_leaf, path_to
 from .crypto import DEFAULT_KDF, SALT_LEN, KdfParams, WrongPassword, derive_key, open_blob, seal, seal_with_key, wipe
 
 MIN_PASSWORD = 12
-IDLE_MINUTES = (1, 5, 10, 30, 60)  # auto-lock choices
-
-
-def boottime() -> float:
-    """Clock that keeps counting while the laptop is suspended (unlike monotonic)."""
-    return time.clock_gettime(time.CLOCK_BOOTTIME)
 
 
 class VaultLocked(Exception):
@@ -59,22 +53,15 @@ def _upgrade(chat: dict) -> None:
 
 
 class Vault:
-    def __init__(
-        self,
-        path: Path,
-        kdf: KdfParams = DEFAULT_KDF,
-        idle_seconds: int = 600,
-        clock: Callable[[], float] = boottime,
-    ):
+    """Stays open until lock() is called: there is no idle timer."""
+
+    def __init__(self, path: Path, kdf: KdfParams = DEFAULT_KDF):
         self.path = Path(path)
         self.kdf = kdf
-        self.idle_seconds = self._default_idle = idle_seconds
-        self.clock = clock
         self._key: bytearray | None = None
         self._salt: bytes | None = None
         self._file_kdf: KdfParams | None = None
         self._data: dict | None = None
-        self._last = 0.0
         self._mutex = threading.RLock()
 
     # --- state ---
@@ -85,29 +72,7 @@ class Vault:
     @property
     @_serialized
     def is_unlocked(self) -> bool:
-        self.check_idle()
         return self._key is not None
-
-    @_serialized
-    def check_idle(self) -> None:
-        if self._key is None:
-            return
-        elapsed = self.clock() - self._last
-        if elapsed > self.idle_seconds or elapsed < 0:
-            self.lock()
-
-    def touch(self) -> None:
-        self._last = self.clock()
-
-    @_serialized
-    def keep_alive(self) -> bool:
-        """An active secret reply counts as use. Idle check first (a suspend still locks), then refresh.
-        Returns False if locked (or idle-expired); never revives a locked vault."""
-        self.check_idle()
-        if self._key is None:
-            return False
-        self.touch()
-        return True
 
     @_serialized
     def create(self, password: str) -> None:
@@ -144,18 +109,14 @@ class Vault:
     @_serialized
     def settings(self) -> dict:
         self._chats()
-        return {"instructions": self._data.get("settings", {}).get("instructions", ""),
-                "idle_minutes": self.idle_seconds // 60}
+        return {"instructions": self._data.get("settings", {}).get("instructions", "")}
 
     @_serialized
-    def save_settings(self, instructions: str, idle_minutes: int) -> dict:
-        new = {"instructions": clean_instructions(instructions), "idle_minutes": idle_minutes}
-        if idle_minutes not in IDLE_MINUTES:
-            raise ValueError(f"idle_minutes must be one of {IDLE_MINUTES}")
+    def save_settings(self, instructions: str) -> dict:
+        new = {"instructions": clean_instructions(instructions)}
         self._chats()
         old = self._data.get("settings", {})
         self._commit(lambda: self._data.__setitem__("settings", new), lambda: self._data.__setitem__("settings", old))
-        self.idle_seconds = idle_minutes * 60
         return self.settings()
 
     def change_password(self, old: str, new: str) -> None:
@@ -184,7 +145,6 @@ class Vault:
                 wipe(check)
             wipe(self._key)
             self._key, self._salt, self._file_kdf = new_key, new_salt, self.kdf
-            self.touch()
 
     @_serialized
     def destroy(self) -> None:
@@ -378,16 +338,12 @@ class Vault:
         self._file_kdf = kdf
         self._key = key
         self._data = data
-        minutes = data.get("settings", {}).get("idle_minutes")
-        self.idle_seconds = minutes * 60 if minutes in IDLE_MINUTES else self._default_idle
         for chat in data["chats"]:
             _upgrade(chat)
-        self.touch()
 
     def _chats(self) -> list:
         if not self.is_unlocked:
             raise VaultLocked()
-        self.touch()
         return self._data["chats"]
 
     def _find(self, chat_id: str) -> dict:
