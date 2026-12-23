@@ -3,6 +3,7 @@
 from datetime import datetime
 import asyncio
 import contextlib
+import functools
 import hashlib
 import json
 import logging
@@ -14,13 +15,13 @@ from pathlib import Path
 
 import anyio
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from pydantic import BaseModel
 
 from .attachments import AttachmentError, process
-from .crypto import DEFAULT_KDF, KdfParams, WrongPassword
+from .crypto import DEFAULT_KDF, KdfParams, WrongPassword, looks_like_vault
 from . import agent, context, files
 from .llm import MAX_TOKENS, LLMError, complete, count_tokens, slots_disabled, stream_chat
 from .store import NormalStore
@@ -49,6 +50,28 @@ class WipeConfirm(BaseModel):
 class Title(BaseModel):
     title: str = "New chat"
     web_mode: str | None = None
+    thinking: bool = True
+
+
+class NewTitle(BaseModel):
+    title: str
+
+
+class Thinking(BaseModel):
+    on: bool
+
+
+class Search(BaseModel):
+    q: str
+
+
+class Instructions(BaseModel):
+    instructions: str
+
+
+class SecretSettings(BaseModel):
+    instructions: str
+    idle_minutes: int
 
 
 class WebMode(BaseModel):
@@ -193,6 +216,8 @@ SECURITY_HEADERS = {
 }
 # 20 MB of attachments is ~27 MB as base64 JSON; anything far beyond that is refused before it is read.
 MAX_REQUEST_BYTES = 32 * 1024 * 1024
+MAX_RESTORE_BYTES = 512 * 1024 * 1024  # a vault backup holds every secret attachment
+RESTORE_PATH = "/api/vault/restore"
 
 CONTEXT_SIZE = int(os.environ.get("PC_CTX", "16384"))  # must match llama-server's -c
 SUMMARY_MAX_TOKENS = 600
@@ -230,6 +255,7 @@ def create_app(
     session = {"token": None}
     unlock_lock = asyncio.Lock()  # one unlock attempt at a time, so the throttle can't be raced
     approvals: dict[str, tuple[asyncio.Future, str, bool]] = {}  # id -> (future, chat_id, secret)
+    running: dict[tuple[bool, str], set[asyncio.Task]] = {}  # (secret, chat_id) -> replies being written
 
     def deny_secret_approvals() -> None:
         """Lock: pending secret-chat approvals resolve as Deny (thread-safe)."""
@@ -272,7 +298,8 @@ def create_app(
         length = request.headers.get("content-length")
         if length is None and "transfer-encoding" in request.headers:
             return JSONResponse({"error": "length_required"}, status_code=411)
-        if length is not None and (not length.isdigit() or int(length) > MAX_REQUEST_BYTES):
+        limit = MAX_RESTORE_BYTES if request.url.path == RESTORE_PATH else MAX_REQUEST_BYTES
+        if length is not None and (not length.isdigit() or int(length) > limit):
             return JSONResponse({"error": "too_large"}, status_code=413)
         return await call_next(request)
 
@@ -341,12 +368,12 @@ def create_app(
         return await count_text(context.message_text(m)) + images * context.IMAGE_TOKENS
 
     async def web_turn(messages: list[dict], chat_id: str, mode: str, secret: bool, allowed: set[str],
-                       ft: files.FileTools | None = None, outside: str | None = None):
+                       ft: files.FileTools | None, outside: str | None, model: Callable, trace: dict):
         """Run the agent loop; yields SSE strings, then ("final", dict) as the last item.
         The loop runs in a task so approval requests can be streamed while it waits.
         Mode "off" runs only the file tools: no web session, nothing touches Tor."""
         q: asyncio.Queue = asyncio.Queue()
-        web = web_session_factory(chat_id, allowed) if mode != "off" else None
+        web = trace["session"] = web_session_factory(chat_id, allowed) if mode != "off" else None
         timed_out = False  # nobody answered: deny the rest of this answer without waiting again
 
         async def approve(req: dict) -> dict:
@@ -372,12 +399,14 @@ def create_app(
         async def pump():
             try:
                 async for kind, val in agent.run_turn(
-                    messages, llm=llm, session=web, mode=mode, approve=approve,
-                    count=count_text, budget=context_budget, files=ft, outside=outside,
+                    messages, llm=model, session=web, mode=mode, approve=approve,
+                    count=count_text, budget=context_budget, files=ft, outside=outside, trace=trace,
                     max_rounds=6 if mode != "off" else FILE_MAX_ROUNDS,
                 ):
                     if secret and not vault.keep_alive():
                         raise VaultLocked()  # locked mid-turn: no further rounds or fetches
+                    if kind == "content":
+                        trace["text"].append(val)
                     await q.put(("final", val) if kind == "final" else ("sse", _sse(kind, val)))
             except Exception as e:  # handed to the stream, which re-raises it
                 await q.put(("raise", e))
@@ -445,96 +474,167 @@ def create_app(
         return files.pinned_text([a for m in run for a in m.get("attachments") or [] if a["kind"] == "text"],
                                  [t for m in run for t in notes[m["id"]]])
 
+    async def standing_instructions(secret: bool) -> str:
+        own = [await asyncio.to_thread(store.instructions)]
+        if secret:
+            own.append((await asyncio.to_thread(vault.settings))["instructions"])
+        text = "\n\n".join(t for t in own if t)
+        return f"The user's standing instructions:\n{text}" if text else ""
+
     def reply_stream(
-        st, chat_id: str, save: Callable[..., None], history: list[dict], mode: str = "off", secret: bool = False
+        st, chat_id: str, save: Callable[..., None], history: list[dict], mode: str = "off", secret: bool = False,
+        thinking: bool = True,
     ) -> StreamingResponse:
-        async def gen():
-            parts = []
+        # what this reply has produced so far; a reply that is cut off is saved from here
+        trace: dict = {"text": [], "steps": [], "sources": [], "session": None, "saved": False}
+        model = llm if thinking else functools.partial(llm, thinking=False)
+
+        def finish(text: str, extra: dict | None = None) -> None:
+            meta = dict(extra or {})
+            if trace["steps"]:
+                meta["web"] = {"steps": trace["steps"], "sources": trace["sources"]}
+                meta["urls"] = sorted(getattr(trace["session"], "new_urls", ()))
+            save(text, meta or None)
+            trace["saved"] = True
+
+        def keep_partial(why: str) -> None:
+            text = "".join(trace["text"])
+            if trace["saved"] or not text.strip():
+                return
             try:
-                notes = await asyncio.to_thread(st.notes, chat_id)
-                # every user message of the turn being answered (after the last reply): a failed
-                # pass on an earlier one is read again here, not left unread
-                tail = len(history)
-                while tail > 0 and history[tail - 1]["role"] == "user":
-                    tail -= 1
-                unread = [m for m in history[tail:] if m["id"] not in notes
-                          and any(a.get("read") == "parts" for a in m.get("attachments") or [])]
-                for m in unread:
-                    async for ev in read_pass(st, chat_id, m, secret):
-                        yield ev
-                if unread:
-                    notes = await asyncio.to_thread(st.notes, chat_id)
-                pin = pinned_notes(history, notes)
-                ft = files.FileTools.from_history(history)
-                budget = context_budget - (await count_text(pin) + context.MSG_OVERHEAD if pin else 0)
-                budget -= files.OPEN_FILE_RESERVE if ft else 0
-                plan = await context.plan(
-                    _alternating(history), count=count_message, budget=budget, summaries=st.summaries(chat_id)
-                )
-                if plan.needs_summary:
-                    yield _sse("status", "Summarizing earlier messages…")
-                    prev, rest = plan.needs_summary
-                    try:
-                        text = await summarizer(context.summary_prompt(prev, rest), max_tokens=SUMMARY_MAX_TOKENS)
-                    except LLMError:
-                        log.warning("could not summarize older messages; sending recent ones only")
-                        text = ""
-                    if text and plan.dropped[-1].get("id"):
-                        st.save_summary(chat_id, plan.dropped[-1]["id"], text)
-                        plan.summary = text
-                if plan.dropped or plan.images_hidden:
-                    yield _sse("context", {
-                        "first_kept_id": plan.first_kept_id if plan.dropped else None,
-                        "dropped": len(plan.dropped),
-                        "images_hidden": plan.images_hidden,
-                        "summarized": bool(plan.dropped and plan.summary),
-                    })
-                msgs = plan.final_messages()
-                if pin:
-                    msgs = files.with_system(msgs, pin)
-                note = now_text()
-                if note:
-                    msgs = with_now(msgs, note)
-                turn_mode, meta = mode, None
-                if turn_mode != "off" and not await tor_check():  # never fall back to a direct fetch
-                    yield _sse("web", TOR_DOWN)
-                    meta = {"web": {"steps": [dict(TOR_DOWN)], "sources": []}, "urls": []}
-                    turn_mode = "off"
-                if turn_mode == "off" and ft is None:
-                    async for kind, text in llm(msgs):
-                        if secret and not vault.keep_alive():
-                            raise VaultLocked()  # a streaming secret reply counts as use
-                        if kind == "content":
-                            parts.append(text)
-                        yield _sse(kind, text)
-                    save("".join(parts), meta)
-                else:
-                    final = None
-                    async with contextlib.aclosing(web_turn(
-                        msgs, chat_id, turn_mode, secret, allowed_urls(history), ft, outside_text(history)
-                    )) as turn:
-                        async for item in turn:
-                            if isinstance(item, tuple):
-                                final = item[1]
-                            else:
-                                yield item
-                    content = final["content"]
-                    if not content.strip():
-                        content = NO_ANSWER
-                        yield _sse("content", NO_ANSWER)
-                    steps = (meta["web"]["steps"] if meta else []) + final["steps"]  # TOR_DOWN first
-                    if steps:
-                        meta = {"web": {"steps": steps, "sources": final["sources"]}, "urls": final["new_urls"]}
-                    save(content, meta)
-                yield _sse("done", True)
-            except LLMError as e:
-                yield _sse("error", str(e))
-            except VaultLocked:
-                yield _sse("error", "vault locked")
+                finish(text, {"partial": why})
+            except (VaultLocked, KeyError):
+                pass  # locked or deleted meanwhile: there is nowhere to keep it
             except Exception as e:
-                # exception text could hold secret-chat URLs or queries: class name only, never the message
-                log.warning("reply failed (%s)", type(e).__name__)
-                yield _sse("error", "something went wrong")
+                log.warning("could not keep a partial reply (%s)", type(e).__name__)
+
+        async def turn():
+            notes = await asyncio.to_thread(st.notes, chat_id)
+            # every user message of the turn being answered (after the last reply): a failed
+            # pass on an earlier one is read again here, not left unread
+            tail = len(history)
+            while tail > 0 and history[tail - 1]["role"] == "user":
+                tail -= 1
+            unread = [m for m in history[tail:] if m["id"] not in notes
+                      and any(a.get("read") == "parts" for a in m.get("attachments") or [])]
+            for m in unread:
+                async for ev in read_pass(st, chat_id, m, secret):
+                    yield ev
+            if unread:
+                notes = await asyncio.to_thread(st.notes, chat_id)
+            pin = pinned_notes(history, notes)
+            rules = await standing_instructions(secret)
+            ft = files.FileTools.from_history(history)
+            budget = context_budget
+            for text in (pin, rules):
+                budget -= await count_text(text) + context.MSG_OVERHEAD if text else 0
+            budget -= files.OPEN_FILE_RESERVE if ft else 0
+            plan = await context.plan(
+                _alternating(history), count=count_message, budget=budget, summaries=st.summaries(chat_id)
+            )
+            if plan.needs_summary:
+                yield _sse("status", "Summarizing earlier messages…")
+                prev, rest = plan.needs_summary
+                try:
+                    text = await summarizer(context.summary_prompt(prev, rest), max_tokens=SUMMARY_MAX_TOKENS)
+                except LLMError:
+                    log.warning("could not summarize older messages; sending recent ones only")
+                    text = ""
+                if text and plan.dropped[-1].get("id"):
+                    st.save_summary(chat_id, plan.dropped[-1]["id"], text)
+                    plan.summary = text
+            if plan.dropped or plan.images_hidden:
+                yield _sse("context", {
+                    "first_kept_id": plan.first_kept_id if plan.dropped else None,
+                    "dropped": len(plan.dropped),
+                    "images_hidden": plan.images_hidden,
+                    "summarized": bool(plan.dropped and plan.summary),
+                })
+            msgs = plan.final_messages()
+            for text in (pin, rules):
+                if text:
+                    msgs = files.with_system(msgs, text)
+            note = now_text()
+            if note:
+                msgs = with_now(msgs, note)
+            turn_mode = mode
+            if turn_mode != "off" and not await tor_check():  # never fall back to a direct fetch
+                yield _sse("web", TOR_DOWN)
+                trace["steps"].append(dict(TOR_DOWN))
+                turn_mode = "off"
+            if turn_mode == "off" and ft is None:
+                async for kind, text in model(msgs):
+                    if secret and not vault.keep_alive():
+                        raise VaultLocked()  # a streaming secret reply counts as use
+                    if kind == "content":
+                        trace["text"].append(text)
+                    yield _sse(kind, text)
+                finish("".join(trace["text"]))
+                return
+            final = None
+            async with contextlib.aclosing(web_turn(
+                msgs, chat_id, turn_mode, secret, allowed_urls(history), ft, outside_text(history), model, trace
+            )) as events:
+                async for item in events:
+                    if isinstance(item, tuple):
+                        final = item[1]
+                    else:
+                        yield item
+            content = final["content"]
+            if not content.strip():
+                content = NO_ANSWER
+                yield _sse("content", NO_ANSWER)
+            finish(content)
+
+        async def gen():
+            """Runs the turn in its own task, so Stop can end it at any point: waiting for the model,
+            reading files, or waiting for an approval. Whatever was written by then is kept."""
+            q: asyncio.Queue = asyncio.Queue()
+
+            async def pump():
+                try:
+                    async with contextlib.aclosing(turn()) as events:
+                        async for ev in events:
+                            q.put_nowait(("sse", ev))
+                    q.put_nowait(("end", None))
+                except Exception as e:
+                    q.put_nowait(("error", e))
+
+            task = asyncio.create_task(pump())
+            task.add_done_callback(lambda t: t.cancelled() and q.put_nowait(("stopped", None)))
+            key = (secret, chat_id)
+            running.setdefault(key, set()).add(task)
+            try:
+                while True:
+                    kind, val = await q.get()
+                    if kind == "sse":
+                        yield val
+                        continue
+                    if kind == "error":
+                        keep_partial("error")
+                        if isinstance(val, LLMError):
+                            reason = str(val)
+                        elif isinstance(val, VaultLocked):
+                            reason = "vault locked"
+                        else:
+                            # exception text could hold secret-chat URLs or queries: class name only, never the message
+                            log.warning("reply failed (%s)", type(val).__name__)
+                            reason = "something went wrong"
+                        yield _sse("error", reason)
+                    else:
+                        if kind == "stopped":
+                            keep_partial("stopped")
+                        yield _sse("done", True)
+                    return
+            finally:
+                running[key].discard(task)
+                if not running[key]:
+                    del running[key]
+                if not task.done():  # the page was closed or reloaded
+                    with anyio.CancelScope(shield=True):
+                        task.cancel()
+                        await asyncio.wait({task})
+                    keep_partial("stopped")
 
         return StreamingResponse(gen(), media_type="text/event-stream")
 
@@ -583,6 +683,40 @@ def create_app(
         end_session()
         return {"ok": True}
 
+    @app.post("/api/vault/touch", dependencies=[Depends(require_token)])
+    def vault_touch():
+        """Typing a long secret message counts as use."""
+        if not vault.keep_alive():
+            raise VaultLocked()
+        return {"ok": True}
+
+    @app.get("/api/vault/backup", dependencies=[Depends(require_token)])
+    def vault_backup():
+        return Response(vault.backup(), media_type="application/octet-stream")
+
+    @app.post(RESTORE_PATH)
+    async def vault_restore(request: Request, replace: bool = False):
+        """Body: password length (4 bytes, big-endian), password, backup file. Raw bytes, because a vault
+        with photos is too big for base64 JSON. Replacing needs no vault password, like wipe: it reveals nothing."""
+        body = await request.body()
+        n = int.from_bytes(body[:4])
+        try:
+            password, blob = body[4:4 + n].decode(), body[4 + n:]
+        except UnicodeDecodeError:
+            password, blob = "", b""
+        if not looks_like_vault(blob):
+            raise HTTPException(400, "This file isn't a Private Chat backup.")
+        async with unlock_lock:
+            if vault.exists() and not replace:
+                raise HTTPException(409, "a vault already exists")
+            try:
+                await asyncio.to_thread(vault.restore, password, blob)
+            except WrongPassword:
+                return JSONResponse({"error": "wrong_password"}, status_code=401)
+            deny_secret_approvals()
+            throttle.success()
+            return open_session()
+
     @app.post("/api/vault/password", dependencies=[Depends(require_token)])
     async def vault_password(body: PasswordChange):
         async with unlock_lock:  # a wrong current password counts like a wrong unlock
@@ -610,6 +744,30 @@ def create_app(
             throttle.success()
         return {"ok": True}
 
+    # --- settings ---
+
+    def checked(fn: Callable, *args):
+        try:
+            return fn(*args)
+        except ValueError as e:
+            raise HTTPException(400, str(e)) from None
+
+    @app.get("/api/settings")
+    def get_settings():
+        return {"instructions": store.instructions()}
+
+    @app.put("/api/settings")
+    def put_settings(body: Instructions):
+        return {"instructions": checked(store.set_instructions, body.instructions)}
+
+    @app.get("/api/secret/settings", dependencies=[Depends(require_token)])
+    def get_secret_settings():
+        return vault.settings()
+
+    @app.put("/api/secret/settings", dependencies=[Depends(require_token)])
+    def put_secret_settings(body: SecretSettings):
+        return checked(vault.save_settings, body.instructions, body.idle_minutes)
+
     # --- chats (same routes for normal and secret; secret ones need the vault token) ---
 
     def add_chat_routes(prefix: str, get_store: Callable, deps: list, secret: bool) -> None:
@@ -618,27 +776,44 @@ def create_app(
                 raise HTTPException(404)
             return value
 
+        def change(chat_id: str, method: str, value):
+            st = get_store()
+            try:
+                checked(getattr(st, method), chat_id, value)
+            except KeyError:
+                raise HTTPException(404) from None
+            return found(st.get_chat(chat_id))
+
         @app.get(prefix, dependencies=deps)
         def list_chats():
             return get_store().list_chats()
 
         @app.post(prefix, dependencies=deps)
         def create_chat(body: Title):
-            try:
-                return get_store().create_chat(body.title, web_mode=body.web_mode)
-            except ValueError as e:
-                raise HTTPException(400, str(e)) from None
+            return checked(get_store().create_chat, body.title, body.web_mode, body.thinking)
+
+        @app.post(prefix + "/search", dependencies=deps)
+        def search(body: Search):  # POST: the words searched for stay out of URLs
+            return get_store().search(body.q)
 
         @app.put(prefix + "/{chat_id}/web", dependencies=deps)
         def set_web_mode(chat_id: str, body: WebMode):
-            st = get_store()
-            try:
-                st.set_web_mode(chat_id, body.mode)
-            except ValueError as e:
-                raise HTTPException(400, str(e)) from None
-            except KeyError:
-                raise HTTPException(404) from None
-            return found(st.get_chat(chat_id))
+            return change(chat_id, "set_web_mode", body.mode)
+
+        @app.put(prefix + "/{chat_id}/thinking", dependencies=deps)
+        def set_thinking(chat_id: str, body: Thinking):
+            return change(chat_id, "set_thinking", body.on)
+
+        @app.put(prefix + "/{chat_id}/title", dependencies=deps)
+        def rename(chat_id: str, body: NewTitle):
+            return change(chat_id, "rename", body.title)
+
+        @app.post(prefix + "/{chat_id}/stop", dependencies=deps)
+        async def stop(chat_id: str):  # async: tasks are cancelled on their own loop
+            tasks = running.get((secret, chat_id), ())
+            for t in tasks:
+                t.cancel()
+            return {"stopped": bool(tasks)}
 
         @app.get(prefix + "/{chat_id}", dependencies=deps)
         def get_chat(chat_id: str):
@@ -651,11 +826,11 @@ def create_app(
 
         def stream_reply(st, chat_id: str, user_id: str) -> StreamingResponse:  # sync: callers thread it
             history = st.history(chat_id, user_id)
-            mode = found(st.get_chat(chat_id))["web_mode"]
+            chat = found(st.get_chat(chat_id))
             return reply_stream(
                 st, chat_id,
                 lambda text, meta=None: st.append_message(chat_id, "assistant", text, parent=user_id, meta=meta),
-                history, mode, secret,
+                history, chat["web_mode"], secret, chat["thinking"],
             )
 
         @app.post(prefix + "/{chat_id}/messages", dependencies=deps)

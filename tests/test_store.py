@@ -78,3 +78,36 @@ def test_notes_unknown_message_raises(tmp_path):
     c = s.create_chat("t")
     with pytest.raises(KeyError):
         s.save_notes(c["id"], "nope", ["x"])
+
+
+def test_deleted_chats_are_erased_from_the_file(tmp_path):
+    s = NormalStore(tmp_path / "chats.db")
+    c = s.create_chat("TITLE-GONE")
+    s.append_message(c["id"], "user", "TEXT-GONE " * 2000)
+    s.delete_chat(c["id"])
+    data = (tmp_path / "chats.db").read_bytes()
+    assert b"TITLE-GONE" not in data and b"TEXT-GONE" not in data
+
+
+def test_chats_deleted_by_an_older_version_are_erased_once(tmp_path):
+    path = tmp_path / "chats.db"
+    s = NormalStore(path)
+    keep = s.create_chat("KEEP")
+    old = s.create_chat("old")
+    s.append_message(old["id"], "user", "LEFTOVER " * 2000)
+    with sqlite3.connect(path) as db:  # what the older version did
+        db.execute("pragma secure_delete = off")
+        db.execute("pragma foreign_keys = on")
+        db.execute("delete from chats where id = ?", (old["id"],))
+        db.execute("pragma user_version = 0")
+    assert b"LEFTOVER" in path.read_bytes()
+    assert [c["id"] for c in NormalStore(path).list_chats()] == [keep["id"]]
+    assert b"LEFTOVER" not in path.read_bytes()
+
+
+def test_database_readable_only_by_owner(tmp_path):
+    path = tmp_path / "chats.db"
+    NormalStore(path)
+    path.chmod(0o644)  # made by an older version
+    NormalStore(path)
+    assert path.stat().st_mode & 0o777 == 0o600

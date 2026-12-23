@@ -11,11 +11,13 @@ from collections.abc import Callable
 from functools import wraps
 from pathlib import Path
 
-from .store import HEAD, check_web_mode
+from .find import match
+from .store import HEAD, check_web_mode, clean_instructions, clean_title
 from .tree import annotate_path, latest_leaf, path_to
 from .crypto import DEFAULT_KDF, SALT_LEN, KdfParams, WrongPassword, derive_key, open_blob, seal, seal_with_key, wipe
 
 MIN_PASSWORD = 12
+IDLE_MINUTES = (1, 5, 10, 30, 60)  # auto-lock choices
 
 
 def boottime() -> float:
@@ -45,6 +47,7 @@ def _copy(obj):
 def _upgrade(chat: dict) -> None:
     """Chats saved before versions existed were a straight line: chain them."""
     chat.setdefault("web_mode", "off")
+    chat.setdefault("thinking", True)
     if "head" in chat:
         return
     prev = None
@@ -65,7 +68,7 @@ class Vault:
     ):
         self.path = Path(path)
         self.kdf = kdf
-        self.idle_seconds = idle_seconds
+        self.idle_seconds = self._default_idle = idle_seconds
         self.clock = clock
         self._key: bytearray | None = None
         self._salt: bytes | None = None
@@ -122,6 +125,38 @@ class Vault:
     def unlock(self, password: str) -> None:
         plaintext, key, salt, kdf = open_blob(password, self.path.read_bytes())
         self._set_open(key, salt, kdf, json.loads(plaintext))
+
+    @_serialized
+    def backup(self) -> bytes:
+        """The encrypted file as it is on disk; it opens with the current password."""
+        self._chats()  # raises when locked
+        return self.path.read_bytes()
+
+    def restore(self, password: str, blob: bytes) -> None:
+        """Replace the vault with a backup. Nothing is touched unless the backup opens with `password`."""
+        plaintext, key, salt, kdf = open_blob(password, blob)
+        data = json.loads(plaintext)
+        with self._mutex:
+            self._write(blob)
+            self.lock()
+            self._set_open(key, salt, kdf, data)
+
+    @_serialized
+    def settings(self) -> dict:
+        self._chats()
+        return {"instructions": self._data.get("settings", {}).get("instructions", ""),
+                "idle_minutes": self.idle_seconds // 60}
+
+    @_serialized
+    def save_settings(self, instructions: str, idle_minutes: int) -> dict:
+        new = {"instructions": clean_instructions(instructions), "idle_minutes": idle_minutes}
+        if idle_minutes not in IDLE_MINUTES:
+            raise ValueError(f"idle_minutes must be one of {IDLE_MINUTES}")
+        self._chats()
+        old = self._data.get("settings", {})
+        self._commit(lambda: self._data.__setitem__("settings", new), lambda: self._data.__setitem__("settings", old))
+        self.idle_seconds = idle_minutes * 60
+        return self.settings()
 
     def change_password(self, old: str, new: str) -> None:
         """Re-encrypt everything under `new` with a fresh salt. The old file stays until the new one is written.
@@ -196,6 +231,7 @@ class Vault:
                     "updated": c["updated"],
                     "head": c["head"],
                     "web_mode": c["web_mode"],
+                    "thinking": c["thinking"],
                     "messages": annotate_path(c["messages"], c["head"]),
                 }
         return None
@@ -219,22 +255,39 @@ class Vault:
         self._commit(lambda: chat.__setitem__("head", new), lambda: chat.__setitem__("head", old))
 
     @_serialized
-    def create_chat(self, title: str, web_mode: str | None = None) -> dict:
+    def search(self, query: str) -> list[dict]:
+        found = [match(c, query) for c in sorted(self._chats(), key=lambda c: c["updated"], reverse=True)]
+        return [f for f in found if f]
+
+    @_serialized
+    def create_chat(self, title: str, web_mode: str | None = None, thinking: bool = True) -> dict:
         mode = check_web_mode(web_mode or "off")
         chats = self._chats()
         chat = {
             "id": secrets.token_hex(8), "title": title, "updated": time.time(), "head": None,
-            "web_mode": mode, "messages": [],
+            "web_mode": mode, "thinking": thinking, "messages": [],
         }
         self._commit(lambda: chats.append(chat), lambda: chats.remove(chat))
-        return {"id": chat["id"], "title": title, "updated": chat["updated"], "web_mode": mode}
+        return {"id": chat["id"], "title": title, "updated": chat["updated"], "web_mode": mode, "thinking": thinking}
+
+    def _set(self, chat_id: str, key: str, value) -> None:
+        chat = self._find(chat_id)
+        old = chat[key]
+        self._commit(lambda: chat.__setitem__(key, value), lambda: chat.__setitem__(key, old))
+
+    @_serialized
+    def rename(self, chat_id: str, title: str) -> str:
+        title = clean_title(title)
+        self._set(chat_id, "title", title)
+        return title
+
+    @_serialized
+    def set_thinking(self, chat_id: str, on: bool) -> None:
+        self._set(chat_id, "thinking", on)
 
     @_serialized
     def set_web_mode(self, chat_id: str, mode: str) -> None:
-        check_web_mode(mode)
-        chat = self._find(chat_id)
-        old = chat["web_mode"]
-        self._commit(lambda: chat.__setitem__("web_mode", mode), lambda: chat.__setitem__("web_mode", old))
+        self._set(chat_id, "web_mode", check_web_mode(mode))
 
     @_serialized
     def append_message(
@@ -325,6 +378,8 @@ class Vault:
         self._file_kdf = kdf
         self._key = key
         self._data = data
+        minutes = data.get("settings", {}).get("idle_minutes")
+        self.idle_seconds = minutes * 60 if minutes in IDLE_MINUTES else self._default_idle
         for chat in data["chats"]:
             _upgrade(chat)
         self.touch()

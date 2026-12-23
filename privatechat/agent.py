@@ -66,8 +66,9 @@ def _read_note(step: dict) -> str:
 async def run_turn(messages: list[dict], *, llm, session: WebSession | None, mode: str,
                    approve: Callable[[dict], Awaitable[dict]], count: Callable[[str], Awaitable[int]],
                    budget: int, max_rounds: int = 6, files: FileTools | None = None,
-                   outside: str | None = None) -> AsyncIterator[tuple[str, object]]:
+                   outside: str | None = None, trace: dict | None = None) -> AsyncIterator[tuple[str, object]]:
     """outside: why the chat already holds text from outside (attachments, earlier web results), or None.
+    trace: "steps" and "sources" are filled in here as they happen, so a stopped turn keeps them.
 
     Prompt-injection rule: once text from outside is in front of the model, it may have been told to put
     chat content into a search query or to encode it in which links it opens. From then on every web
@@ -76,7 +77,8 @@ async def run_turn(messages: list[dict], *, llm, session: WebSession | None, mod
     msgs = list(messages)
     web_on = mode != "off" and session is not None
     answer_ok: bool | None = None  # ask_once verdict for this answer
-    steps, sources, seen_src = [], [], set()
+    trace = {} if trace is None else trace
+    steps, sources, seen_src = trace.setdefault("steps", []), trace.setdefault("sources", []), set()
     content = ""
     for rnd in range(1, max_rounds + 1):
         await _trim(msgs, count, budget)
